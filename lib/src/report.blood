@@ -48,6 +48,8 @@ pub struct ResultSet {
     pub operations_per_sample: u64
     pub target_batch_ns: u64 = 0
     pub concurrency: u64
+    pub keep_alive: bool = false
+    pub warmup_requests: u64 = 0
     pub failed_samples: u64 = 0
     pub excluded_rounds: u64 = 0
     pub base_ns: Option<std.perf.stats.SpreadSummary> = .None
@@ -63,7 +65,8 @@ priv fn summarize(c: Case, paired: bool, move rows: Vec<Observation>) -> ResultS
     let ops = if c.kind == "http" { c.requests } else if c.kind == "native" { c.batch } else { 1 }
     let result = ResultSet {
         id: c.id.clone(), kind: c.kind.clone(), fixture: c.fixture.clone(), scope,
-        operations_per_sample: ops, target_batch_ns: c.target_batch_ns, concurrency: c.concurrency
+        operations_per_sample: ops, target_batch_ns: c.target_batch_ns, concurrency: c.concurrency,
+        keep_alive: c.keep_alive, warmup_requests: c.warmup_requests
     }
     let base: Vec<u64> = []
     let head: Vec<u64> = []
@@ -195,6 +198,7 @@ pub fn summary(report: Report) -> str {
             if row.warmup { continue }
             if row.correct_per_second is .Some(rate) {
                 text.push("  ${row.side}: ${std.text.fmt_f64_fixed(rate, 1)} correct/s errors=${s.errors}")
+                text.push(" connections=${s.connections} reused=${s.reused_requests}")
                 if s.startup_ns > 0 { text.push(" startup=${s.startup_ns} ns") }
                 if row.p50_ns is .Some(p) {
                     text.push(" p50/95/99 ns: $p/${row.p95_ns ?? 0}/${row.p99_ns ?? 0}")

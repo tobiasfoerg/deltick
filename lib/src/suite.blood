@@ -7,9 +7,21 @@ pub struct Command {
     pub stdout: Option<str> = .None
 }
 
+@derive(std.Hash)
+pub struct HttpInput {
+    pub path: str
+    pub bytes: Vec<u8>
+    pub content_type: Option<str> = .None
+    pub status: u64 = 200
+}
+
 pub struct Http {
     pub url: str
-    pub body: str
+    pub body: str = ""
+    pub inputs: Vec<HttpInput> = []
+    pub content_type: Option<str> = .None
+    pub keep_alive: bool = false
+    pub warmup_requests: u64 = 0
     pub status: u64 = 200
     pub server: Vec<str> = []
     pub ready: str = "/"
@@ -28,6 +40,10 @@ priv struct Case {
     url: str = ""
     ready: str = "/"
     body: str = ""
+    inputs: Vec<HttpInput> = []
+    content_type: Option<str> = .None
+    keep_alive: bool = false
+    warmup_requests: u64 = 0
     concurrency: u64 = 1
     requests: u64 = 100
     batch: u64 = 1
@@ -119,6 +135,8 @@ pub fn Suite.http(mut s: Suite, name: str, h: Http) {
     let id = case_id(mut s, name)
     s.entries.push(Case {
         id, kind: "http", argv: h.server.clone(), url: h.url.clone(), ready: h.ready.clone(),
+        inputs: h.inputs.clone(), content_type: h.content_type.clone(),
+        keep_alive: h.keep_alive, warmup_requests: h.warmup_requests,
         body: h.body.clone(), status: h.status, requests: h.requests, concurrency: h.concurrency
     })
 }
@@ -202,8 +220,9 @@ priv fn case_error(c: Case, targets: Targets) -> str {
         if arg.contains("\0") { return "NUL in argv" }
     }
     if c.kind == "http" {
+        let invalid = input_error(c.inputs, c.status, c.body, c.content_type, c.warmup_requests)
+        if !invalid.is_empty() { return invalid }
         if !c.ready.starts_with("/") || c.ready.contains("#") { return "invalid readiness path" }
-        if c.status < 100 || c.status > 599 { return "invalid HTTP status" }
         if c.concurrency == 0 || c.concurrency > 128 || c.requests < c.concurrency || c.requests > 100000 {
             return "expected 1..128 workers and concurrency..100000 requests"
         }

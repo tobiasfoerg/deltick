@@ -1,5 +1,76 @@
 namespace bench
 
+priv fn response_error(wire: [u8], want: HttpInput) -> str {
+    let c = Conn { fd: -1, phase: PHASE_READING, buf: std.bytes.Bytes.new(), sent: 0, started_ns: 0 }
+    // Split headers, binary payload, size lines and CRLF across individual reads.
+    for b in wire {
+        c.buf.push_byte(b)
+        if receive(mut c, want, false) is .Some(msg) { return msg.clone() }
+    }
+    if c.phase != PHASE_DONE { return receive(mut c, want, true) ?? "" }
+    ""
+}
+
+test "binary streaming handles fragmented chunks and rejects truncation and surplus" {
+    let want = HttpInput { path: "/", bytes: [0u8, 255u8, 120u8], content_type: .Some("application/octet-stream") }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n")
+    wire.push_byte(0)
+    wire.push_byte(255)
+    wire.push_str("\r\n1\r\nx\r\n0\r\n")
+    assert(response_error(wire.view_of(), want).contains("incomplete"))
+    wire.push_str("X-Final: yes\r\n\r\n")
+    assert(response_error(wire.view_of(), want).is_empty())
+    want.bytes[1] = 254
+    assert(response_error(wire.view_of(), want).contains("body"))
+    want.bytes[1] = 255
+    wire.push_byte(120)
+    assert(!response_error(wire.view_of(), want).is_empty())
+}
+
+test "response framing rejects malformed and ambiguous records" {
+    let want = HttpInput { path: "/", bytes: [120u8] }
+    for suffix in ["z\r\n", "1\r\nx??0\r\n\r\n", "1\r\nx\r\n0\r\nContent-Length: 1\r\n\r\n",
+        "1\r\nx\r\n0\r\n", "1000001\r\n", "0\r\n\r\n"] {
+        let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$suffix"
+        assert(!response_error(response, want).is_empty())
+    }
+    assert(!response_error("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx", want).is_empty())
+    assert(!response_error("HTTP/1.1 200 OK\r\nContent-Length : 1\r\n\r\nx", want).is_empty())
+    assert(!response_error("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxx", want).is_empty())
+    assert(!parse_head("HTTP/1.1 200 OK\r\nConnection: keep-alive, Close\r\nContent-Length: 1\r\n\r\n").persistent)
+    assert(!parse_head("HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n").persistent)
+    assert(!parse_head("HTTP/1.1 200 OK\r\n\r\n").persistent)
+    want.content_type = .Some("text/plain")
+    assert(response_error("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx", want).contains("Content-Type"))
+    assert(response_error("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\nx", want).is_empty())
+}
+
+test "HTTP input validation is local and fingerprint includes binary content" {
+    let s = Suite.new()
+    let h = Http {
+        url: "http://127.0.0.1:8080/", keep_alive: true, warmup_requests: 16,
+        inputs: [HttpInput { path: "/a", bytes: [0u8, 255u8], content_type: .Some("application/octet-stream") }]
+    }
+    s.http("binary", h)
+    assert(validate(s, Targets {}).is_empty())
+    h.inputs[0].bytes[1] = 1
+    let other = Suite.new()
+    other.http("binary", h)
+    assert(std.Hash.hash(s.entries) != std.Hash.hash(other.entries))
+    for path in ["//elsewhere", "/a\r\nbad", "relative", "/fragment#x"] {
+        h.inputs[0].path = path.clone()
+        let bad = Suite.new()
+        bad.http("bad", h)
+        assert(validate(bad, Targets {}).contains("path"))
+    }
+    h.inputs[0].path = "/ok"
+    h.body = "ambiguous"
+    let mixed = Suite.new()
+    mixed.http("mixed", h)
+    assert(!validate(mixed, Targets {}).is_empty())
+}
+
 test "invalid response lengths cannot validate as an empty body" {
     assert(!parse_head("HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n").valid)
     assert(!parse_head("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 3\r\n\r\n").valid)

@@ -16,10 +16,11 @@ priv fn sample_case(c: Case, target: str, timeout_ms: u64) -> Sample needs { std
     }
     let w = Web {
         url: endpoint(c, target), ready: c.ready.clone(),
+        content_type: c.content_type.clone(), keep_alive: c.keep_alive, warmup_requests: c.warmup_requests,
         body: c.body.clone(), status: c.status, concurrency: c.concurrency,
         requests: c.requests, server: move argv
     }
-    http(w, timeout_ms)
+    http_inputs(w, c.inputs, timeout_ms)
 }
 
 /// Use the slower side's elapsed time to limit work. Both sides must measure
