@@ -213,8 +213,7 @@ priv fn valid_field(line: str) -> bool {
     for i in 0..line.len() {
         let b = line.byte(i)
         if i < colon {
-            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
-                b == 45 || b == 95) { return false }
+            if !http_token_byte(b) { return false }
         } else if (b < 32 && b != 9) || b == 127 { return false }
     }
     true

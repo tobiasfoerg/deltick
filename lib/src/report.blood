@@ -11,11 +11,11 @@ pub struct Observation {
     pub p50_ns: Option<u64> = .None
     pub p95_ns: Option<u64> = .None
     pub p99_ns: Option<u64> = .None
+    pub ttfb_p50_ns: Option<u64> = .None
+    pub ttfb_p95_ns: Option<u64> = .None
+    pub ttfb_p99_ns: Option<u64> = .None
+    pub hardware: Option<std.perf.HwSample> = .None
     pub client_cpu_busy: bool = false
-}
-
-priv fn rank(times: Vec<u64>, pct: u64) -> u64 {
-    times[(times.len() * pct + 99) / 100 - 1]
 }
 
 priv fn observe(side: str, round: u64, warmup: bool, web: bool, move s: Sample) -> Observation {
@@ -28,13 +28,12 @@ priv fn observe(side: str, round: u64, warmup: bool, web: bool, move s: Sample) 
     if web && row.sample.ns > 0 {
         row.client_cpu_busy = row.sample.client_cpu_us >= 0 && row.sample.client_cpu_us.to_f64() * 1000.0 >= row.sample.ns.to_f64() * 0.9
         row.correct_per_second = .Some(row.sample.operations.to_f64() * 1000000000.0 / row.sample.ns.to_f64())
-        let times = row.sample.latency_ns.clone()
-        if !times.is_empty() {
-            times.sort()
-            row.p50_ns = .Some(rank(times, 50))
-            row.p95_ns = .Some(rank(times, 95))
-            row.p99_ns = .Some(rank(times, 99))
-        }
+        row.p50_ns = percentile_ns(row.sample.latency_ns, row.sample.latency_histogram, 50)
+        row.p95_ns = percentile_ns(row.sample.latency_ns, row.sample.latency_histogram, 95)
+        row.p99_ns = percentile_ns(row.sample.latency_ns, row.sample.latency_histogram, 99)
+        row.ttfb_p50_ns = percentile_ns(row.sample.ttfb_ns, row.sample.ttfb_histogram, 50)
+        row.ttfb_p95_ns = percentile_ns(row.sample.ttfb_ns, row.sample.ttfb_histogram, 95)
+        row.ttfb_p99_ns = percentile_ns(row.sample.ttfb_ns, row.sample.ttfb_histogram, 99)
     }
     row
 }
@@ -51,6 +50,8 @@ pub struct ResultSet {
     pub concurrency: u64
     pub keep_alive: bool = false
     pub warmup_requests: u64 = 0
+    pub max_p95_ns: u64 = 0
+    pub min_correct_per_second: u64 = 0
     pub failed_samples: u64 = 0
     pub excluded_rounds: u64 = 0
     pub base_ns: Option<std.perf.stats.SpreadSummary> = .None
@@ -67,7 +68,8 @@ priv fn summarize(c: Case, paired: bool, move rows: Vec<Observation>) -> ResultS
     let result = ResultSet {
         id: c.id.clone(), kind: c.kind.clone(), fixture: c.fixture.clone(), scope,
         operations_per_sample: ops, target_batch_ns: c.target_batch_ns, concurrency: c.concurrency,
-        keep_alive: c.keep_alive, warmup_requests: c.warmup_requests
+        keep_alive: c.keep_alive, warmup_requests: c.warmup_requests,
+        max_p95_ns: c.max_p95_ns, min_correct_per_second: c.min_correct_per_second
     }
     let base: Vec<u64> = []
     let head: Vec<u64> = []
@@ -103,8 +105,11 @@ priv fn summarize(c: Case, paired: bool, move rows: Vec<Observation>) -> ResultS
 
 @derive(std.Json)
 pub struct Report {
+    pub environment: Environment = Environment {}
+    pub schedule: str = "single"
     pub machine: str = ""
     pub hardware_requested: bool = false
+    pub hardware_scope: str = "Linux user-space runner thread and inherited children across sample lifecycle; excludes external servers"
     pub pin_cpu: Option<u64> = .None
     pub baseline_rev: Option<str> = .None
     pub baseline_unix_ns: Option<i64> = .None
@@ -130,6 +135,24 @@ pub struct Report {
     pub error: str = ""
     pub ok: bool = true
     pub results: Vec<ResultSet> = []
+}
+
+priv fn add_warnings(mut r: Report, item: ResultSet) {
+    for data in [item.base_ns, item.head_ns] {
+        if data is .Some(s) {
+            if s.count < 6 { r.warnings.push("${item.id}: fewer than six measured rounds"); break }
+            if s.relative_iqr > 0.10 || s.relative_mad > 0.08 {
+                r.warnings.push("${item.id}: noisy timings (relative IQR > 10% or relative MAD > 8%)")
+                break
+            }
+        }
+    }
+    for row in item.observations {
+        if row.included && row.client_cpu_busy {
+            r.warnings.push("${item.id}: load generator near one CPU; check saturation")
+            break
+        }
+    }
 }
 
 priv fn spread(name: str, data: Option<std.perf.stats.SpreadSummary>, ops: u64) -> str {
@@ -183,16 +206,22 @@ priv fn comparison_line(v: std.perf.stats.PerfVerdict) -> str {
     "  base/head time: ${std.text.fmt_f64_fixed(v.ratio(), 3)}x (95% CI ${std.text.fmt_f64_fixed(lo, 3)}–${std.text.fmt_f64_fixed(hi, 3)}), $label\n"
 }
 
+priv fn regression_line(g: Regression) -> str {
+    let bound = if g.lower_pct is .Some(x) { "${std.text.fmt_f64_fixed(x, 2)}%" } else { "unavailable" }
+    "${g.method}: ${std.text.fmt_f64_fixed(g.change_pct, 2)}% change, lower bound $bound (${g.verdict})"
+}
+
 pub fn summary(report: Report) -> str {
     if !report.error.is_empty() { return "run failed: ${report.error}\n" }
     let text = "${report.tool} ${report.os}/${report.arch} warmup=${report.warmup} repeats=${report.repeats}\n"
+    text.push("${report.environment.cpu_model} schedule=${report.schedule} affinity=${report.environment.affinity}\n")
+    if report.hardware_requested { text.push("hardware: ${report.hardware_scope}\n") }
     for w in report.warnings { text.push("  warning: $w\n") }
     for e in report.gate_errors { text.push("  FAIL $e\n") }
     for item in report.results {
         text.push("${item.id} (${item.kind}) failed=${item.failed_samples} excluded=${item.excluded_rounds}\n")
         if item.regression is .Some(g) {
-            let bound = if g.lower_pct is .Some(x) { "${std.text.fmt_f64_fixed(x, 2)}%" } else { "unavailable" }
-            text.push("  ${g.method}: ${std.text.fmt_f64_fixed(g.change_pct, 2)}% change, lower bound $bound (${g.verdict})\n")
+            text.push("  ${regression_line(g)}\n")
         }
         if item.kind == "native" { text.push("  batch: ${item.operations_per_sample} operations\n") }
         text.push(spread("base", item.base_ns, item.operations_per_sample))
@@ -210,6 +239,9 @@ pub fn summary(report: Report) -> str {
                 text.push("  FAIL ${row.side} round=${row.round} warmup=${row.warmup}: ${s.error}\n")
             }
             if row.warmup { continue }
+            if row.hardware is .Some(hw) {
+                text.push("  ${row.side} round=${row.round} counters: ${std.json.encode(hw)}\n")
+            }
             if row.correct_per_second is .Some(rate) {
                 text.push("  ${row.side}: ${std.text.fmt_f64_fixed(rate, 1)} correct/s errors=${s.errors}")
                 text.push(" connections=${s.connections} reused=${s.reused_requests}")
@@ -219,6 +251,9 @@ pub fn summary(report: Report) -> str {
                 if s.startup_ns > 0 { text.push(" startup=${s.startup_ns} ns") }
                 if row.p50_ns is .Some(p) {
                     text.push(" p50/95/99 ns: $p/${row.p95_ns ?? 0}/${row.p99_ns ?? 0}")
+                }
+                if row.ttfb_p50_ns is .Some(p) {
+                    text.push(" TTFB p50/95/99 ns: $p/${row.ttfb_p95_ns ?? 0}/${row.ttfb_p99_ns ?? 0}")
                 }
                 if s.latency_ns.len() < 100 { text.push(" (sparse tail)") }
                 if row.client_cpu_busy { text.push(" (client near one CPU; check saturation)") }

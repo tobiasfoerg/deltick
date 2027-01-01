@@ -1,9 +1,12 @@
 namespace bench
 
-priv fn sample_case(c: Case, target: str, pid: u64, timeout_ms: u64) -> Sample needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
+priv fn sample_case(c: Case, target: str, pid: u64, timeout_ms: u64, paired: bool, mut reference: Option<Vec<u8>>) -> Sample needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
     let argv = c.argv.clone()
     if !argv.is_empty() && !target.is_empty() { argv[0] = target.clone() }
     if c.kind == "command" {
+        if paired && c.stdout.is_none() {
+            return paired_command(argv, c.status, c.stdout, timeout_ms, mut reference)
+        }
         return command(argv, c.status, c.stdout, timeout_ms)
     }
     if c.kind == "native" {
@@ -37,22 +40,16 @@ priv fn calibrated_batch(target_ns: u64, pilots: Vec<Observation>) -> u64 {
     if count > MAX_SIMPLE_BATCH { MAX_SIMPLE_BATCH } else { count }
 }
 
-priv fn architecture() -> str needs { std.sys.Env } {
-    if std.os.host_arch() is .Some(cpu) {
-        if cpu == .Aarch64 { return "arm64" }
-        return "x86_64"
-    }
-    "unknown"
-}
-
 pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } fails { std.sys.IoError } {
     let report = Report {
         os: if std.os.macos() { "macOS" } else { "Linux" },
-        arch: architecture(), cpus: std.os.cpu_count(), started_unix_ns: std.time.wall_ns(),
+        arch: host_arch_name(), cpus: std.os.cpu_count(), started_unix_ns: std.time.wall_ns(),
         suite_fingerprint: "${std.Hash.hash(suite.entries)}",
         conditions: suite.conditions.clone(), base: targets.base.clone(), head: targets.head.clone(),
         base_rev: targets.base_rev.clone(), head_rev: targets.head_rev.clone(), build: targets.build.clone(),
-        timeout_ms: suite.timeout_ms, warmup: suite.warmup, repeats: suite.repeats
+        timeout_ms: suite.timeout_ms, warmup: suite.warmup, repeats: suite.repeats,
+        hardware_requested: targets.hardware, pin_cpu: targets.pin_cpu,
+        schedule: if targets.head.is_some() { "ABBA" } else { "single" }
     }
     report.error = validate(suite, targets)
     if !report.error.is_empty() {
@@ -60,9 +57,26 @@ pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.s
         return move report
     }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let guard: Option<AffinityGuard> = if targets.pin_cpu is .Some(cpu) {
+        let pinned = try pin_cpu(cpu)
+        match move pinned {
+            .Ok(g) => Option.Some(move g),
+            .Err(e) => {
+                watcher.close()?
+                report.ok = false
+                report.error = e.message()
+                return move report
+            },
+        }
+    } else { Option.None }
+    let host = environment()
+    report.machine = "${host.cpu_model} / ${host.os_version} / ${host.kernel_version} / ${host.memory_bytes} / ${host.affinity} / ${host.cpu_quota_us}:${host.cpu_period_us}"
+    report.warnings = environment_warnings(host)
+    report.environment = move host
     let paired = targets.head.is_some()
     let candidate = targets.head.clone() ?? ""
     let width: u64 = if paired { 2 } else { 1 }
+    let unavailable = false
     for entry in suite.entries {
         let c = entry.clone()
         let rows: Vec<Observation> = []
@@ -70,18 +84,27 @@ pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.s
             let warmup = i < suite.warmup
             let round = if warmup { i } else { i - suite.warmup }
             let (first, second) = std.perf.stats.abba_order(round)
+            let reference: Option<Vec<u8>> = .None
             for slot in 0..width {
                 let head = paired && (if slot == 0 { first } else { second }) == 1
                 let side = if head { "head" } else { "base" }
+                let counters = if targets.hardware { std.perf.HwCounters.open_inherited() }
+                    else { std.perf.HwCounters.none() }
+                let before = counters.read()
                 let s = if !report.error.is_empty() { empty() }
-                    else if head { sample_case(c, candidate, targets.head_pid, suite.timeout_ms) }
-                    else { sample_case(c, targets.base, targets.base_pid, suite.timeout_ms) }
+                    else if head { sample_case(c, candidate, targets.head_pid, suite.timeout_ms, paired, mut reference) }
+                    else { sample_case(c, targets.base, targets.base_pid, suite.timeout_ms, paired, mut reference) }
+                let delta = counters.read().diff(before)
+                std.perf.HwCounters.close(move counters)
                 if (std.sys.Signals.try_recv(watcher) ?? .Some(.Term)).is_some() {
                     report.error = "cancelled"
                     report.ok = false
                 }
                 if !report.error.is_empty() { s.error = add_note(s.error, "cancelled") }
-                rows.push(observe(side, round, warmup, c.kind == "http", move s))
+                let row = observe(side, round, warmup, c.kind == "http", move s)
+                if delta.any() { row.hardware = .Some(delta) }
+                else if targets.hardware { unavailable = true }
+                rows.push(move row)
             }
             if !report.error.is_empty() { break }
             if warmup && i == 0 && c.target_batch_ns > 0 {
@@ -90,9 +113,23 @@ pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.s
         }
         let item = summarize(c, paired, move rows)
         if item.failed_samples > 0 { report.ok = false }
+        let errors = budget_errors(item)
+        for error in errors { gate_error(mut report, error) }
+        add_warnings(mut report, item)
         report.results.push(move item)
         if !report.error.is_empty() { break }
     }
+    match move guard {
+        .Some(g) => {
+            let restored = try AffinityGuard.restore(move g)
+            if restored is .Err(e) {
+                report.error = add_note(report.error, e.message())
+                report.ok = false
+            }
+        },
+        .None => {},
+    }
     watcher.close()?
+    if unavailable { report.warnings.push("Inherited hardware counters unavailable for one or more samples (Linux PMU access required)") }
     move report
 }

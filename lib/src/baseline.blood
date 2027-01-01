@@ -45,7 +45,9 @@ priv fn baseline_context(r: Report) -> str {
     let fields: Vec<str> = [r.tool.clone(), r.compiler.clone(), r.suite_fingerprint.clone(),
         r.os.clone(), r.arch.clone(), "${r.cpus}", r.conditions.clone(), r.build.clone(),
         "${r.warmup}", "${r.repeats}", "${r.timeout_ms}", authority, r.machine.clone(),
-        "${r.hardware_requested}", "${r.pin_cpu}"]
+        "${r.hardware_requested}", "${r.pin_cpu}", "${r.environment.available_cpus}",
+        "${r.environment.logical_cpus}", "${r.environment.physical_cpus}", "${r.environment.performance_cpus}",
+        "${r.environment.page_bytes}", "${r.environment.pids_limit}"]
     std.json.encode(fields)
 }
 
@@ -130,7 +132,10 @@ priv fn gate_error(mut report: Report, msg: str) {
 }
 
 priv fn evaluate(mut r: Report, saved: Option<Baseline>, limit: Option<u64>) {
-    if !r.ok { return }
+    if !r.error.is_empty() { return }
+    for item in r.results {
+        if item.failed_samples > 0 { return }
+    }
     if saved is .Some(previous) {
         let error = compatible(previous, r)
         if !error.is_empty() { gate_error(mut r, error); return }
@@ -147,8 +152,12 @@ priv fn evaluate(mut r: Report, saved: Option<Baseline>, limit: Option<u64>) {
             continue
         }
         let g = regression(original, current, saved.is_none(), r.results.len(), limit)
-        if limit.is_some() && (g.lower_pct.is_none() || g.verdict == "regression") {
-            gate_error(mut r, "$id: ${g.verdict} (limit ${limit ?? 0}%, increase repeats for sparse measurements)")
+        if limit is .Some(pct) {
+            if g.lower_pct.is_none() {
+                gate_error(mut r, "$id: insufficient evidence for $pct% limit; increase repeats")
+            } else if g.verdict == "regression" {
+                gate_error(mut r, "$id: regression exceeds $pct% limit; ${regression_line(g)}")
+            }
         }
         r.results[i].regression = .Some(g)
     }

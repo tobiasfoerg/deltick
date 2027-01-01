@@ -1,0 +1,44 @@
+namespace bench
+
+@derive(std.Json)
+priv struct Budget {
+    id: str
+    max_p95_ns: u64
+    min_correct_per_second: u64
+}
+
+priv fn apply_budgets(mut suite: Suite, limits: Vec<Budget>) -> str {
+    if limits.is_empty() { return "empty budget list" }
+    let seen: std.Set<str> = std.Set.new()
+    for limit in limits {
+        if !seen.insert(limit.id.clone()) { return "duplicate budget: ${limit.id}" }
+        if limit.max_p95_ns == 0 && limit.min_correct_per_second == 0 { return "empty budget: ${limit.id}" }
+        let matched = false
+        for c in mut suite.entries {
+            if c.id == limit.id && c.kind == "http" {
+                matched = true
+                c.max_p95_ns = limit.max_p95_ns
+                c.min_correct_per_second = limit.min_correct_per_second
+                break
+            }
+        }
+        if !matched { return "budget needs a selected HTTP case: ${limit.id}" }
+    }
+    ""
+}
+
+priv fn budget_errors(item: ResultSet) -> Vec<str> {
+    let errors: Vec<str> = []
+    if item.max_p95_ns == 0 && item.min_correct_per_second == 0 { return errors }
+    for row in item.observations {
+        if !row.included { continue }
+        let label = "${item.id} ${row.side} round ${row.round}"
+        if item.max_p95_ns > 0 && (row.p95_ns.is_none() || (row.p95_ns ?? 0) > item.max_p95_ns) {
+            errors.push("$label: p95 ${row.p95_ns ?? 0} ns exceeds ${item.max_p95_ns} ns or unavailable")
+        }
+        if item.min_correct_per_second > 0 && (row.correct_per_second ?? 0.0) < item.min_correct_per_second.to_f64() {
+            errors.push("$label: ${row.correct_per_second ?? 0.0} correct/s below ${item.min_correct_per_second}")
+        }
+    }
+    errors
+}

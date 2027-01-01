@@ -6,6 +6,12 @@ priv struct Usage {
     words: [i64; 18]
 }
 
+@repr(C)
+@derive(Copy)
+priv struct LoadAvg {
+    values: [f64; 3]
+}
+
 pub extern service UsageSys {
     fn read(who: i32, mut usage: Usage) -> i32 = "getrusage"
     @target(os: "macos")
@@ -16,6 +22,24 @@ pub extern service UsageSys {
     priv fn socket_info(pid: i32, fd: i32, flavor: i32, @ptr mut data: [u8], size: i32) -> i32 = "proc_pidfdinfo"
     @target(os: "macos")
     priv fn usage(pid: i32, flavor: i32, mut data: DarwinUsage) -> i32 = "proc_pid_rusage"
+    @target(os: "macos")
+    priv fn sysctl(name: std.ffi.CStr, @ptr mut oldp: [u8], mut oldlen: u64, @ptr newp: Option<[u8]>, newlen: u64) -> i32 = "sysctlbyname"
+    priv fn load_average(mut values: LoadAvg, count: i32) -> i32 = "getloadavg"
+    priv fn page_size() -> i32 = "getpagesize"
+    @target(os: "linux")
+    priv fn sched_getaffinity(pid: i32, cpusetsize: u64, @ptr mut mask: [u8]) -> i32 fails { std.os.Errno } = "sched_getaffinity"
+    @target(os: "linux")
+    priv fn sched_setaffinity(pid: i32, cpusetsize: u64, @ptr mask: [u8]) -> i32 fails { std.os.Errno } = "sched_setaffinity"
+}
+
+priv fn host_load_average() -> (Option<f64>, Option<f64>, Option<f64>) needs { UsageSys } {
+    let avg = LoadAvg { values: [0.0, 0.0, 0.0] }
+    let n = UsageSys.load_average(mut avg, 3)
+    if n < 1 { return (.None, .None, .None) }
+    let one: Option<f64> = if avg.values[0] >= 0.0 { .Some(avg.values[0]) } else { .None }
+    let five: Option<f64> = if n >= 2 && avg.values[1] >= 0.0 { .Some(avg.values[1]) } else { .None }
+    let fifteen: Option<f64> = if n >= 3 && avg.values[2] >= 0.0 { .Some(avg.values[2]) } else { .None }
+    (one, five, fifteen)
 }
 
 priv fn client_cpu_us() -> i64 needs { UsageSys } {

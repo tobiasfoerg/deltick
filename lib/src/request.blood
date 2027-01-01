@@ -16,14 +16,16 @@ priv const HTTP_MAX_INPUTS: u64 = 100_000
 priv const HTTP_MAX_INPUT_TOTAL: u64 = 67_108_864
 priv const HTTP_MAX_WARMUP: u64 = 100_000
 
+priv fn http_token_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 ||
+            c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
 priv fn request_token(value: str, max_len: u64) -> bool {
     if value.is_empty() || value.len() > max_len { return false }
     for i in 0..value.len() {
-        let c = value.byte(i)
-        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
-            c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 ||
-            c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
-        if !ok { return false }
+        if !http_token_byte(value.byte(i)) { return false }
     }
     true
 }

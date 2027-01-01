@@ -1,0 +1,178 @@
+namespace bench
+
+priv fn has_warning(warnings: Vec<str>, needle: str) -> bool {
+    for w in warnings {
+        if w.contains(needle) { return true }
+    }
+    false
+}
+
+test "environment defaults are explicit and JSON-compatible" {
+    let e = Environment {}
+    assert(e.os.is_empty() && e.os_version.is_empty() && e.kernel_version.is_empty())
+    assert(e.arch.is_empty() && e.cpu_model.is_empty())
+    assert(e.physical_cpus == 0 && e.logical_cpus == 0 && e.available_cpus == 0)
+    assert(e.performance_cpus == 0 && e.memory_bytes == 0 && e.page_bytes == 0)
+    assert(e.load_1m.is_none() && e.load_5m.is_none() && e.load_15m.is_none())
+    assert(e.affinity == "unavailable")
+    assert(e.cpu_quota_us == 0 && e.cpu_period_us == 0 && e.cpu_throttled_us == 0)
+    assert(e.psi_cpu_avg10_bp == 0 && e.cpu_steal_pm == 0)
+    assert(!e.memory_pressure_high && e.pids_limit == 0)
+    let encoded = std.json.encode(e)
+    assert(encoded.contains("\"affinity\":\"unavailable\""))
+    let decoded: Environment = std.json.decode(encoded)?
+    assert(decoded.os.is_empty() && decoded.logical_cpus == 0 && decoded.load_1m.is_none())
+    assert(decoded.affinity == "unavailable")
+    let empty: Environment = std.json.decode("{}")?
+    assert(empty.os.is_empty() && empty.available_cpus == 0 && empty.affinity == "unavailable")
+}
+
+test "environment reports host metadata and serializes it" {
+    provide { std.sys.Host, std.os.Libc, UsageSys } {
+        let e = environment()
+        assert(e.os == "macOS" || e.os == "Linux")
+        assert(e.arch == "arm64" || e.arch == "x86_64")
+        assert(e.logical_cpus >= 1 && e.available_cpus >= 1)
+        assert(e.available_cpus <= e.logical_cpus)
+        assert(e.memory_bytes > 0 && e.page_bytes > 0)
+        assert(!e.cpu_model.is_empty())
+        assert(e.load_1m.is_some() && e.load_5m.is_some() && e.load_15m.is_some())
+        if std.os.macos() {
+            assert(e.os_version.len() > 0 && e.kernel_version.len() > 0)
+            assert(e.affinity == "unavailable")
+        }
+        let round: Environment = std.json.decode(std.json.encode(e))?
+        assert(round.os == e.os && round.arch == e.arch && round.cpu_model == e.cpu_model)
+        assert(round.logical_cpus == e.logical_cpus && round.memory_bytes == e.memory_bytes)
+        assert(round.affinity == e.affinity)
+    }
+}
+
+test "environment warnings are empty for an empty idle host" {
+    assert(environment_warnings(Environment {}).is_empty())
+    let idle = Environment { available_cpus: 4, logical_cpus: 4, load_1m: .Some(0.5) }
+    assert(environment_warnings(idle).is_empty())
+}
+
+test "environment warnings flag load thresholds relative to available CPUs" {
+    let moderate = Environment { available_cpus: 4, logical_cpus: 4, load_1m: .Some(2.0) }
+    assert(has_warning(environment_warnings(moderate), "background activity"))
+    let high = Environment { available_cpus: 4, logical_cpus: 4, load_1m: .Some(8.0) }
+    assert(has_warning(environment_warnings(high), "is high"))
+    let one_cpu = Environment { available_cpus: 1, logical_cpus: 1, load_1m: .Some(1.5) }
+    let w = environment_warnings(one_cpu)
+    assert(w.len() == 1 && w[0].contains("is high"))
+}
+
+test "environment warnings flag affinity, quota, throttling, pressure and steal" {
+    let restricted = Environment { available_cpus: 2, logical_cpus: 8 }
+    let a = environment_warnings(restricted)
+    assert(a.len() == 1 && a[0].contains("affinity"))
+    let quota = Environment {
+        available_cpus: 8, logical_cpus: 8, cpu_quota_us: 200000, cpu_period_us: 100000
+    }
+    assert(has_warning(environment_warnings(quota), "CPU quota"))
+    let no_quota = Environment {
+        available_cpus: 8, logical_cpus: 8, cpu_quota_us: 800000, cpu_period_us: 100000
+    }
+    assert(environment_warnings(no_quota).is_empty())
+    let throttled = Environment {
+        available_cpus: 4, logical_cpus: 4, cpu_throttled_us: 5000
+    }
+    assert(has_warning(environment_warnings(throttled), "throttling"))
+    let pressure = Environment { available_cpus: 4, logical_cpus: 4, psi_cpu_avg10_bp: 1000 }
+    let p = environment_warnings(pressure)
+    assert(has_warning(p, "pressure") && has_warning(p, "10.00%"))
+    let some_pressure = Environment { available_cpus: 4, logical_cpus: 4, psi_cpu_avg10_bp: 250 }
+    assert(has_warning(environment_warnings(some_pressure), "some background contention"))
+    let steal = Environment { available_cpus: 4, logical_cpus: 4, cpu_steal_pm: 100 }
+    let s = environment_warnings(steal)
+    assert(has_warning(s, "steal") && has_warning(s, "10.0%"))
+    let memory = Environment { available_cpus: 4, logical_cpus: 4, memory_pressure_high: true }
+    assert(has_warning(environment_warnings(memory), "memory pressure"))
+}
+
+test "os-release, cpuinfo and meminfo parsers handle representative text" {
+    let release = "NAME=\"Ubuntu\"\nVERSION=\"24.04.1 LTS (Noble)\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n"
+    assert(parse_os_release(release) == "Ubuntu 24.04.1 LTS")
+    assert(parse_os_release("NAME=Demo\nVERSION=1.2\n") == "Demo 1.2")
+    assert(parse_os_release("PRETTY_NAME='Quoted OS'\n") == "Quoted OS")
+    assert(parse_os_release("").is_empty())
+
+    let cpu = "processor : 0\nmodel name : Test CPU\nphysical id : 0\ncore id : 0\n\nprocessor : 1\nmodel name : Test CPU\nphysical id : 0\ncore id : 1\n\nprocessor : 2\nmodel name : Test CPU\nphysical id : 0\ncore id : 0\n\nprocessor : 3\nmodel name : Test CPU\nphysical id : 0\ncore id : 1\n"
+    let parsed = parse_cpuinfo(cpu)
+    assert(parsed.0 == "Test CPU" && parsed.1 == 4 && parsed.2 == 2)
+    let arm = "processor : 0\nProcessor : AArch64 Processor\nprocessor : 1\n"
+    let arm_parsed = parse_cpuinfo(arm)
+    assert(arm_parsed.0 == "AArch64 Processor" && arm_parsed.1 == 2 && arm_parsed.2 == 0)
+    let none = parse_cpuinfo("")
+    assert(none.0.is_empty() && none.1 == 0 && none.2 == 0)
+
+    assert(parse_meminfo_total("MemTotal:       16384 kB\nMemFree: 1 kB\n") == 16777216u64)
+    assert(parse_meminfo_total("MemFree: 1 kB\n") == 0)
+}
+
+test "cpu mask helpers check bits, singletons and ranges" {
+    let bytes = std.bytes.Bytes.zeroed(CPU_MASK_BYTES)
+    let raw = bytes.slice_mut(0, CPU_MASK_BYTES)
+    assert(mask_count(raw) == 0 && format_cpu_list(raw, CPU_MASK_BITS).is_empty())
+    mask_set(mut raw, 3)
+    mask_set(mut raw, 4)
+    mask_set(mut raw, 5)
+    mask_set(mut raw, 9)
+    mask_set(mut raw, 1024)
+    assert(mask_has(raw, 3) && !mask_has(raw, 6) && !mask_has(raw, 1024))
+    assert(mask_count(raw) == 4)
+    assert(format_cpu_list(raw, CPU_MASK_BITS) == "3-5,9")
+    assert(!mask_is_single(raw, 3))
+    let one = std.bytes.Bytes.zeroed(CPU_MASK_BYTES)
+    let one_raw = one.slice_mut(0, CPU_MASK_BYTES)
+    mask_set(mut one_raw, 7)
+    assert(mask_is_single(one_raw, 7) && !mask_is_single(one_raw, 6))
+}
+
+@target(os: "macos")
+test "affinity helper is explicitly unsupported on macOS" {
+    provide { UsageSys } {
+        assert(!affinity_supported())
+        assert(affinity_mask_text() == "unavailable")
+        let result: std.Result<bool, AffinityError> = try {
+            let guard = pin_cpu(0u64)?
+            guard.restore_quiet()
+            true
+        }
+        let rejected = match result {
+            .Ok(_) => false,
+            .Err(.Unsupported) => true,
+            .Err(_) => false,
+        }
+        assert(rejected)
+        assert(AffinityError.message(.Unsupported).contains("Linux"))
+    }
+}
+
+@target(os: "linux")
+test "pin_cpu saves, verifies and restores the affinity mask" {
+    provide { UsageSys } {
+        assert(affinity_supported())
+        let before = affinity_mask_text()
+        assert(before != "unavailable")
+        let dash = before.find("-") ?? (before.find(",") ?? before.len())
+        let cpu = std.num.parse_u64(before[0..dash]) ?? 0
+        let guard = pin_cpu(cpu)?
+        assert(affinity_mask_text() == "${cpu}")
+        guard.restore()?
+        assert(affinity_mask_text() == before)
+        let invalid: std.Result<u64, AffinityError> = try {
+            let g = pin_cpu(CPU_MASK_BITS)?
+            g.restore_quiet()
+            1u64
+        }
+        let rejected = match invalid {
+            .Err(.InvalidCpu { .. }) => true,
+            _ => false,
+        }
+        assert(rejected)
+        assert(affinity_mask_text() == before)
+    }
+}
