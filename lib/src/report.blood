@@ -19,7 +19,9 @@ priv fn rank(times: Vec<u64>, pct: u64) -> u64 {
 }
 
 priv fn observe(side: str, round: u64, warmup: bool, web: bool, move s: Sample) -> Observation {
-    if s.error.is_empty() && (s.ns == 0 || s.operations == 0 || s.errors > 0) {
+    if s.error.is_empty() && s.ns == 0 {
+        s.error = "duration below clock resolution; increase the batch or workload"
+    } else if s.error.is_empty() && (s.operations == 0 || s.errors > 0) {
         s.error = "invalid duration, operation count or failed requests"
     }
     let row = Observation { side: side.clone(), round, warmup, included: false, sample: move s }
@@ -103,7 +105,7 @@ pub struct Report {
     pub arch: str
     pub cpus: u64
     pub started_unix_ns: i64
-    pub plan_fingerprint: str
+    pub suite_fingerprint: str
     pub conditions: str
     pub base: str
     pub head: Option<str>

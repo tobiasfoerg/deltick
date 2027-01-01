@@ -1,0 +1,71 @@
+namespace bench
+
+priv const USAGE: str = "Usage: blood-bench (check|run) [--filter TEXT] [--base TARGET [--head TARGET]] [--warmup N] [--repeats N] [--timeout-ms N] [--base-rev ID] [--head-rev ID] [--build LABEL] [--json]"
+
+priv fn reject(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2
+}
+
+priv fn print_result(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    let sent = try std.sys.Stdio.write_out(text)
+    if sent.is_ok() { code } else { reject("report write failed") }
+}
+
+priv fn select_cases(mut s: Suite, filter: str) {
+    s.entries.retain { c => c.id.contains(filter) }
+}
+
+/// Run a project's definitions directly. The same executable is the isolated
+/// native worker unless the caller selects another build with --base/--head.
+pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" { return print_result("$USAGE\n", 0) }
+    if args.len() == 4 && args[0] == "__sample" {
+        let batch = std.num.parse_u64(args[3]) ?? 0
+        if args[1].is_empty() || args[2].is_empty() || batch == 0 { return 2 }
+        return worker(define, args[1], args[2], batch)
+    }
+    if args.is_empty() || (args[0] != "run" && args[0] != "check") { return reject(USAGE) }
+    let suite = Suite.new()
+    define(mut suite)
+    let targets = Targets {}
+    let json = false
+    let flags: std.Set<str> = std.Set.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if !flags.insert(flag.clone()) { return reject("duplicate flag: $flag") }
+        if flag == "--json" { json = true }
+        else {
+            i += 1
+            if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return reject(USAGE) }
+            let value = args[i].clone()
+            match flag {
+                "--filter" => select_cases(mut suite, value),
+                "--base" => targets.base = value,
+                "--head" => targets.head = .Some(value),
+                "--base-rev" => targets.base_rev = value,
+                "--head-rev" => targets.head_rev = value,
+                "--build" => targets.build = value,
+                "--warmup" => suite.warmup = std.num.parse_u64(value) ?? std.u64.MAX,
+                "--repeats" => suite.repeats = std.num.parse_u64(value) ?? 0,
+                "--timeout-ms" => suite.timeout_ms = std.num.parse_u64(value) ?? 0,
+                _ => return reject(USAGE),
+            }
+        }
+        i += 1
+    }
+    let error = validate(suite, targets)
+    if !error.is_empty() { return reject(error) }
+    if args[0] == "check" {
+        let ids: Vec<str> = []
+        for c in suite.entries { ids.push(c.id.clone()) }
+        let text = if json { std.json.encode(ids) } else { std.text.join(ids, "\n") }
+        return print_result("$text\n", 0)
+    }
+    let result = try run(suite, targets)
+    let .Ok(report) = result else { return reject("signal watcher failed") }
+    let out = if json { "${std.json.encode(report)}\n" } else { summary(report) }
+    print_result(out, if report.ok { 0 } else { 1 })
+}

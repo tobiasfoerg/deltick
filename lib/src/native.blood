@@ -54,17 +54,7 @@ namespace bench
 /// overhead; use batches large enough to amortize it and compare several batch sizes. This
 /// function performs no warmup and does not retry or bound setup/op/teardown time itself.
 ///
-/// ```blood
-/// let s = bench.measure(
-///     3u64, 64u64,
-///     { c => c },                              // setup: case -> fresh fixture
-///     { f => f * 2u64 + 1u64 },                // op: mut fixture -> result
-///     { _c, f, r => if r == f * 2u64 + 1u64 { "" } else { "wrong value" } },
-///     { _c, _f => () },
-/// )
-/// assert s.error == "" && s.operations == 64u64 && s.errors == 0u64
-/// ```
-pub fn measure<C, F: std.Storable, R: std.Hash>(
+priv fn measure<C, F: std.Storable, R: std.Hash>(
     c: C,
     batch: u64,
     setup: C -> F,

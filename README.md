@@ -1,6 +1,6 @@
 # blood-bench
 
-Benchmark commands, HTTP services and typed Blood functions. Define a workload once, run it against one build or supply two targets for a paired comparison. See the [original scope](SCOPE.md) for design goals.
+Benchmark commands, HTTP services and native functions. Write the suite in Blood, compile it once and use that executable to check, run or compare workloads. See the [original scope](SCOPE.md) for design goals.
 
 ## Quickstart
 
@@ -8,31 +8,84 @@ Use **Blood 0.0.30** with its native build prerequisites. The CLI has no script 
 
 ```sh
 mkdir -p out
-blood build cli.main --release -o out/bench
-blood build example.main --release -o out/sums
+blood build cli.main --release -o out/blood-bench
 blood build web_server.main --release -o out/web_server
-./out/bench check examples/command.json
-./out/bench run examples/command.json
-./out/bench run examples/http.json
-./out/bench run examples/native.json --json > out/native-report.json
+./out/blood-bench check
+./out/blood-bench run
+./out/blood-bench run --filter math/sum/ --json > out/native-report.json
 ```
 
-`check` validates the plan without launching a process or sending requests. `run` performs validation again and checks actual results. Exit codes: `0` success, `1` failed or cancelled run, `2` invalid input or infrastructure error. A statistically inconclusive result or slowdown does not fail CI. `--json` writes one report to stdout, including for failed measurements. Plan errors go to stderr.
+`check` validates registrations and lists IDs without launching workloads, setting up fixtures or sending requests. `--filter` selects a case-sensitive substring of an ID. An empty selection is an error. `--json` prints the selected IDs for `check` or one report for `run`, including failed measurements. Diagnostics go to stderr. Exit codes: `0` success, `1` failed or cancelled run, `2` invalid input or infrastructure error. An inconclusive result or slowdown does not fail CI.
 
-## Plans and comparisons
+## Write a suite
 
-The [command plan](examples/command.json) runs `/bin/echo` with an argument and checks exact stdout including its newline. `argv` goes directly to the OS. Use trusted plans only: they can execute arbitrary programs with your permissions. Commands default to exit `status` 0. Omit `stdout` to check only status. Stdin and stderr go to the null device. Stdout has a 16 MiB limit and uses Blood's lossy UTF-8 decoding. Elapsed time spans launch, stdout capture and observed child exit. Validation, group cleanup and reaping occur afterwards.
+The [compiled example](examples/suite/main.blood) groups workloads with `describe`. `bench` takes a timed callback. `each` provides a nested scope and one typed value at a time:
 
-For comparison, supply two builds of the same workload. This example compares two paths to the same executable as a smoke test:
+```blood
+priv fn define(mut s: bench.Suite) {
+    s.describe("math") { b =>
+        b.bench("simple") { std.u64.black_box(42u64).isqrt() }
+        b.each([32u64, 1024u64]) { c, size =>
+            let options = bench.Fixture<u64, Vec<u64>, u64> {
+                param: size, batch: 128, setup: range, validate: check_sum
+            }
+            c.fixture("sum", options) { values => sum(mut values) }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, bench.UsageSys } {
+        bench.cli(define)
+    }
+}
+```
+
+In another Blood project, include [lib](lib) as a workspace member. Give the executable `ffi: Ffi {}` and depend on `bench` with `allow_ffi: true` as in [package.blood](package.blood). Use the same `main` and build that entry point as `blood-bench`. Discovery runs the function passed to `bench.cli`. Rebuild after edits. There is no directory scan or runtime definition file.
+
+IDs combine group names, the benchmark name and parameter labels, for example `math/sum/32`. Nested `describe` calls add path components. Duplicate IDs fail validation. `each` uses the Blood display value. Use `each_named` with a label function for records. Labels and declarations run during discovery and can run again in an isolated worker; keep them deterministic and free of side effects. Put expensive preparation in `setup`. Only the selected timed body and its fixtures run in a worker.
+
+### Functions and fixtures
+
+`bench` batches 128 calls and consumes their results. For correctness checks or custom batches use `fixture`. Its generic arguments are parameter, fixture and result types. In the example `range(move size: u64)` creates an owned vector, `sum` takes a mutable borrow and returns a `u64`, and `check_sum` reads the size, fixture and result. The compiler checks all three signatures together. Both `math/sum` and `math/reverse` use the same options and inputs. Filter by `/32` to see both alongside the copy benchmark.
+
+The example also uses a typed record, a custom label and explicit teardown:
+
+```blood
+b.describe("vectors") { group =>
+    group.each_named([Input { size: 32, fill: 7 }], size_label) { c, input =>
+        c.fixture("copy", bench.Fixture<Input, Vec<u64>, Vec<u64>> {
+            param: input, batch: 128, setup: filled,
+            validate: check_copy, teardown: .Some(teardown)
+        }) { values => copy_values(mut values) }
+    }
+}
+```
+
+The library hashes typed inputs and `param` independently of the display label. Include fixture versions or expected data in your input when changes matter. The hash cannot detect changes hidden inside setup, captured values or validation code.
+
+Setup takes ownership of a copy of the parameter and produces a fresh fixture per operation. The timed loop passes each fixture by mutable borrow to the callback, storing results in a preallocated vector. After timing, the harness hashes results, validates every result and calls optional teardown. Return an empty string on success or a public diagnostic. Fixtures drop automatically. Fixture batch size defaults to 128 (range 1–1000000); memory scales with it. Index and checksum barriers discourage optimization. Avoid constant operations and compare several batch sizes: time includes loop, barrier and result-storage overhead.
+
+Blood 0.0.30 stores setup, validation and teardown as noncapturing function pointers. The [suite API](lib/src/suite.blood) accepts the measured operation as a scoped closure that can borrow local values. It passes the closure directly to the [timing loop](lib/src/native.blood). Each batch runs in a fresh copy of the suite executable. Launch and setup count against the timeout and stay outside the timed interval. Worker stdout is reserved for internal communication.
+
+## Comparisons and run policy
+
+This smoke test compares two paths to the same command:
 
 ```sh
-./out/bench run examples/compare.json --base /bin/echo
-./out/bench run examples/compare.json --base /bin/echo --head /bin/../bin/echo
+./out/blood-bench run --filter echo --base /bin/echo
+./out/blood-bench run --filter echo --base /bin/echo --head /bin/../bin/echo
 ```
 
-`{target}` in `argv[0]` selects the program. Other arguments, expected results, IDs, fixtures and measurement policy stay fixed. For an external HTTP service use `http://{target}/path` and pass `host:port` targets. Supply **distinct** target strings for paired runs. The tool does not check out revisions or build them. Build both with comparable compiler flags. Record revision IDs and workload build settings with `--base-rev`, `--head-rev` and `--build`; these are user-supplied labels. Keep the plan and artifacts with the report; use non-sensitive target names.
+For native comparisons, compile the same suite against each revision. For example, with two builds in `out/`:
 
-Each plan contains `cases` with unique `id` and `kind`. Optional plan fields:
+```sh
+./out/blood-bench run --filter sum/ --base ./out/base --head ./out/head --json
+```
+
+Use distinct target strings and select one target type with `--filter`. A command or managed service target replaces the executable only. External HTTP targets replace the authority (`host:port`), preserving the path and query. Native targets are suite executables; the harness rejects missing cases, mismatched input fingerprints or different batch counts. Build with comparable flags. Record revision IDs and workload build settings with `--base-rev`, `--head-rev` and `--build`; these are user-supplied labels.
+
+Set these fields on `s` in `define`. The CLI can override the first three with `--warmup`, `--repeats` and `--timeout-ms`:
 
 | Field | Default | Meaning |
 |---|---:|---|
@@ -43,25 +96,27 @@ Each plan contains `cases` with unique `id` and `kind`. Optional plan fields:
 
 Cases run serially. Each comparison round runs both sides, alternating base/head then head/base. The measured order restarts after warmup. A failed side excludes its whole pair; a failed warmup also fails the run. Raw observations retain order, side, round, warmup and inclusion flags. To measure a first invocation, use zero warmups and one single-version repeat. Each command, managed server and native worker gets a fresh process. Warmups may prime shared caches; no disk cache flushing, CPU pinning or external state reset is performed.
 
-## HTTP services
+## Commands and HTTP services
 
-[The HTTP plan](examples/http.json) runs a local fixture on `127.0.0.1:18080`. Change both the port argument and URL if needed. With `argv`, the runner checks the local address is available, launches a foreground server, waits for readiness, runs the load and stops its own process group. The bind check and child liveness checks reduce accidental attribution; they cannot prove who owns a socket if another process races startup. Omit `argv` for an existing server. External services are never stopped.
+```blood
+s.describe("io") { b =>
+    b.command("echo", bench.Command {
+        program: "/bin/echo", args: ["hello"], stdout: .Some("hello\n")
+    })
+    b.http("http/ok", bench.Http {
+        server: ["./out/web_server", "18080"], url: "http://127.0.0.1:18080/ok",
+        ready: "/health", body: "ok", concurrency: 4, requests: 100
+    })
+}
+```
+
+Commands pass arguments directly to the OS. Exit `status` defaults to 0. Omit `stdout` to check only status. Stdin and stderr go to the null device. Stdout has a 16 MiB limit and uses Blood's lossy UTF-8 decoding. Elapsed time spans launch, stdout capture and observed child exit. Validation, group cleanup and reaping occur afterwards.
+
+The example runs a local fixture on `127.0.0.1:18080`. Change both the port argument and URL if needed. With `server`, the runner checks the local address is available, launches a foreground server, waits for readiness, runs the load and stops its own process group. The bind check and child liveness checks reduce accidental attribution; they cannot prove who owns a socket if another process races startup. Omit `server` for an existing service. External services are never stopped.
 
 The client uses HTTP/1.1 GET with a fresh connection per request. Use `localhost` or a numeric IP. No DNS, TLS, redirects, compression or keep-alive. The readiness path defaults to `/` and must return 200–399. Managed `startup_ns` measures launch to readiness. The timeout covers readiness and load together. Each load request must match both `status` and the exact UTF-8 `body`. Responses are limited to 16 MiB including headers (64 KiB header limit). Use dedicated endpoints and small responses.
 
 `concurrency` sets 1–128 simultaneous connections (default 1). `requests` defaults to 100 and must be at least concurrency and at most 100000. The client counts only validated responses toward `correct_per_second`. Any error invalidates the sample. Unissued requests at timeout count as errors. Raw latencies include issued failures and span connection setup through validation. Per-sample p50, p95 and p99 use nearest rank. Fewer than 100 observations give little evidence for p99.
-
-## Typed native suites
-
-The [example package](examples/native/main.blood) dispatches stable IDs to ordinary typed cases. Add a workspace member depending on `bench` as in [its manifest](examples/native/package.blood). Define setup, operation, validation and teardown functions, then pass the dispatcher to `bench.worker` from `main`. The core call is:
-
-```blood
-bench.measure(c, batch, setup, sum, check, release)
-```
-
-`setup(c)` produces a fresh owned fixture per operation. The timed loop passes each fixture by mutable borrow to `sum`, storing each result in a preallocated vector. After timing, the harness hashes results, checks every result against its case and fixture, and runs teardown. Validation returns an empty string on success or a public diagnostic. Index and checksum barriers discourage optimization; avoid constant operations and compare multiple batch sizes. The time includes loop, barrier and result-storage overhead. Memory scales with the batch. See [the generic signature](lib/src/native.blood) for bounds and callback modes.
-
-[The native plan](examples/native.json) names the worker executable, case ID, `batch` (1–1000000) and `fixture` version. Each worker receives the ID and batch size and reserves stdout for its reply. The harness rejects a different fixture version, ID or operation count. Change fixture versions when inputs or validation change. Identity is declared by the suite; the harness cannot prove the contents match. For paired builds use `"argv":["{target}"]` and pass the two compiled workers. Worker launch and setup count against the timeout and stay outside the timed batch.
 
 ## Reading the report
 
@@ -69,7 +124,7 @@ bench.measure(c, batch, setup, sum, check, release)
 
 `comparison` uses Blood's `std.perf.stats.analyze_ns` defaults: median paired base/head duration ratio, bootstrap 95% interval, at least six valid pairs and a 2% practical threshold. Above 1 favors head. Inspect the interval, reason and raw samples before drawing conclusions. A confidence interval cannot correct systematic bias.
 
-Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, targets, conditions and a non-cryptographic plan fingerprint. They omit argv, expected bodies and captured output. IDs, target strings, fixture labels, conditions and validator diagnostics are public report data. Reports are buffered in memory; choose request and repeat counts accordingly.
+Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, targets, conditions and a non-cryptographic fingerprint of selected registrations. They omit argv, expected bodies and captured output. IDs, target strings, conditions and validator diagnostics are public report data. Reports are buffered in memory; choose request and repeat counts accordingly.
 
 ## Resource and lifecycle limits
 
@@ -81,14 +136,15 @@ Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, 
 
 ## Verification
 
-After building the three binaries above:
+After the quickstart builds:
 
 ```sh
 blood check
 blood lint
 blood test --engine native --dev
 blood test --engine native --release
+blood build probe.main --release -o out/probe
 sh tests/e2e.sh
 ```
 
-The integration script uses a POSIX shell and `jq` for test assertions. It exercises timeouts, group cleanup, cancellation, stale fixtures, invalid pairs, JSON reports and loopback HTTP. See [the runner tests](lib/src/runner_tests.blood) for using `bench.Plan` and `bench.run` directly from Blood.
+The integration script uses a POSIX shell and `jq` for test assertions, and Blood for a negative compilation test. It exercises the [second suite](tests/suite/main.blood), timeouts, group cleanup, cancellation, stale fixtures, invalid pairs, JSON reports and loopback HTTP on ports 18080–18082. Run one integration script at a time. See [the runner tests](lib/src/runner_tests.blood) for using `bench.Suite` and `bench.run` directly from Blood.

@@ -1,10 +1,12 @@
 namespace bench
 
-test "typed plan fails closed before dispatch on duplicate ID" {
+test "typed suite fails closed before dispatch on duplicate ID" {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
-        let c = Case { id: "x", kind: "command", argv: ["/bin/echo"] }
-        let plan = Plan { cases: [c.clone(), c] }
-        let report = run(plan, Targets {})?
+        let suite = Suite {}
+        let cmd = Command { program: "/bin/echo" }
+        suite.command("x", cmd)
+        suite.command("x", cmd)
+        let report = run(suite, Targets {})?
         assert(!report.ok && report.error.contains("duplicate"))
         assert(report.results.is_empty())
     }
@@ -12,12 +14,10 @@ test "typed plan fails closed before dispatch on duplicate ID" {
 
 test "paired runs share argv and omit failed matched observations" {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
-        let c = Case {
-            id: "echo", kind: "command", argv: ["{target}", "ok"], stdout: .Some("ok\n")
-        }
-        let plan = Plan { cases: [c], repeats: 2, warmup: 0 }
+        let suite = Suite { repeats: 2, warmup: 0 }
+        suite.command("echo", Command { program: "/bin/echo", args: ["ok"], stdout: .Some("ok\n") })
         let targets = Targets { base: "/bin/echo", head: .Some("/bin/false") }
-        let report = run(plan, targets)?
+        let report = run(suite, targets)?
         assert(!report.ok)
         let result = report.results[0]
         assert(result.excluded_rounds == 2 && result.failed_samples == 2)

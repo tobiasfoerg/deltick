@@ -1,0 +1,149 @@
+namespace bench
+
+priv fn text_setup(move input: str) -> str { move input }
+priv fn text_validate(input: str, f: view str, result: view u64) -> str {
+    if input == f && result == f.len() { "" } else { "wrong length" }
+}
+
+test "typed options accept owned parameters and infer the operation input" {
+    let s = Suite { selected: "length" }
+    s.fixture("length", Fixture<str, str, u64> {
+        param: "sample", setup: text_setup, validate: text_validate
+    }) { text => text.len() }
+    let .Some(reply) = s.reply else {
+        assert(false)
+        return
+    }
+    assert(reply.sample.operations == 128 && reply.sample.error.is_empty())
+}
+
+priv fn fixture(move n: u64) -> u64 { n }
+priv fn square(mut n: u64) -> u64 { n * n }
+priv fn check_square(n: u64, _f: view u64, r: view u64) -> str {
+    if n == 9 && r == 81 { "" } else { "wrong case" }
+}
+priv fn unreachable_setup(move _n: u64) -> u64 {
+    assert(false)
+    0
+}
+
+test "groups and parameters restore scope and never run timed bodies during discovery" {
+    let s = Suite.new()
+    let calls = std.cell.Cell.new<u64>(0)
+    s.describe("outer") { b =>
+        b.describe("inner") { g =>
+            g.each([1u64, 2u64]) { c, n =>
+                c.bench("simple") { calls.set(n); n }
+                c.command("echo", Command { program: "/bin/echo", args: ["$n"] })
+            }
+        }
+        b.bench("sibling") { calls.set(3); 3u64 }
+    }
+    s.describe("next") { b =>
+        b.http("health", Http { url: "http://127.0.0.1:8080/", body: "ok" })
+    }
+    assert(calls.get() == 0)
+    assert(validate(s, Targets {}).is_empty())
+    assert(s.entries[0].id == "outer/inner/simple/1")
+    assert(s.entries[3].id == "outer/inner/echo/2")
+    assert(s.entries[4].id == "outer/sibling")
+    assert(s.entries[5].id == "next/health")
+    select_cases(mut s, "inner/simple")
+    assert(s.entries.len() == 2)
+}
+
+test "duplicate generated IDs are rejected" {
+    let s = Suite.new()
+    s.describe("g") { b =>
+        b.each([7u64, 7u64]) { c, n =>
+            c.bench("dup") { n }
+        }
+    }
+    assert(validate(s, Targets {}).contains("duplicate ID: g/dup/7"))
+}
+
+test "a worker rejects mismatched inputs before setup" {
+    let s = Suite { selected: "changed", expected_fixture: "stale" }
+    s.fixture("changed", Fixture<u64, u64, u64> {
+        param: 2, setup: unreachable_setup, validate: check_square
+    }) { f => square(mut f) }
+    let .Some(reply) = s.reply else {
+        assert(false)
+        return
+    }
+    assert(reply.sample.error.contains("fixture"))
+}
+
+test "worker skips unselected setup and timed bodies" {
+    let s = Suite { selected: "g/selected/2" }
+    let calls = std.cell.Cell.new<u64>(0)
+    s.describe("g") { b =>
+        b.each([1u64, 2u64]) { c, n =>
+            c.fixture("skip", Fixture<u64, u64, u64> {
+                param: n, setup: unreachable_setup, validate: check_square
+            }) { f => square(mut f) }
+            c.bench("selected") {
+                assert(n == 2)
+                calls.set(calls.get() + 1)
+                n
+            }
+        }
+    }
+    assert(calls.get() == 128 && s.reply.is_some())
+}
+
+test "registration and filtering do not call fixtures or operations" {
+    let s = Suite.new()
+    s.each([9u64, 2u64]) { b, n =>
+        b.fixture("square", Fixture<u64, u64, u64> {
+            param: n, batch: 4, setup: unreachable_setup, validate: check_square
+        }) { f => square(mut f) }
+    }
+    assert(validate(s, Targets {}).is_empty())
+    assert(s.entries[0].id == "square/9" && s.entries[1].id == "square/2")
+    select_cases(mut s, "/2")
+    assert(s.entries.len() == 1 && s.entries[0].id == "square/2")
+    assert(s.reply.is_none())
+    select_cases(mut s, "missing")
+    assert(!validate(s, Targets {}).is_empty())
+}
+
+test "selected worker runs a single batch of typed fixtures only" {
+    let s = Suite { selected: "square/9" }
+    s.each([2u64, 9u64]) { b, n =>
+        b.fixture("square", Fixture<u64, u64, u64> {
+            param: n, batch: 4, setup: fixture, validate: check_square
+        }) { f => square(mut f) }
+    }
+    let .Some(reply) = s.reply else {
+        assert(false)
+        return
+    }
+    assert(reply.id == "square/9" && reply.sample.error.is_empty())
+    assert(s.entries.len() == 1 && reply.fixture == s.entries[0].fixture)
+    assert(reply.sample.operations == 4)
+}
+
+test "external comparison only replaces the HTTP authority" {
+    let s = Suite.new()
+    s.http("get", Http { url: "http://localhost:9000/count?size=3", body: "42" })
+    let t = Targets { base: "127.0.0.1:8081", head: .Some("localhost:8082") }
+    assert(validate(s, t).is_empty())
+    assert(endpoint(s.entries[0], t.base) == "http://127.0.0.1:8081/count?size=3")
+    t.base = "localhost:8081/changed"
+    assert(!validate(s, t).is_empty())
+    t.base = "host.invalid"
+    assert(!validate(s, t).is_empty())
+}
+
+test "paired policy and target type are checked after filtering" {
+    let s = Suite.new()
+    s.command("echo", Command { program: "/bin/echo" })
+    s.http("http", Http { url: "http://localhost:8000", body: "" })
+    let t = Targets { base: "a", head: .Some("b") }
+    assert(!validate(s, t).is_empty())
+    select_cases(mut s, "echo")
+    assert(validate(s, t).is_empty())
+    s.repeats = 3
+    assert(!validate(s, t).is_empty())
+}

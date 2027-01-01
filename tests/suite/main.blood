@@ -1,0 +1,70 @@
+namespace probe
+
+priv fn setup(move size: u64) -> Vec<u64> {
+    let values: Vec<u64> = Vec.with_capacity(size)
+    for i in 0..size { values.push(i) }
+    values
+}
+
+priv fn sum(mut values: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for n in values { total += n }
+    total
+}
+
+priv fn check(size: u64, values: view Vec<u64>, result: view u64) -> str {
+    if values.len() == size && result == size * (size - 1u64) / 2u64 { "" } else { "wrong sum" }
+}
+
+priv fn release(_size: u64, _values: view Vec<u64>) {
+    // Owned vectors drop automatically after teardown.
+}
+
+priv fn define(mut s: bench.Suite) {
+    s.command("fail/status", bench.Command {
+        program: "/bin/sh", args: ["-c", "exit 17"], stdout: .None, status: 17
+    })
+    s.command("fail/output", bench.Command {
+        program: "/bin/echo", args: ["wrong"], stdout: .Some("right"), status: 0
+    })
+    s.command("fail/hang", bench.Command {
+        program: "/bin/sh",
+        args: ["-c", "echo $$$$ > hang.pid; sleep 60 & echo $$! > hang-child.pid; wait"],
+        stdout: .None, status: 0
+    })
+    s.command("cancel/loop", bench.Command {
+        program: "/bin/sh",
+        args: ["-c", "echo $$$$ > active.pid; exec sleep 15"],
+        stdout: .None, status: 0
+    })
+    s.http("http/external", bench.Http {
+        url: "http://127.0.0.1:18081/ok", body: "ok", status: 200,
+        server: [], ready: "/health", concurrency: 4, requests: 100
+    })
+    s.http("http/wrong", bench.Http {
+        url: "http://127.0.0.1:18081/ok", body: "wrong", status: 200,
+        server: ["./out/web_server", "18081"], ready: "/health", concurrency: 4, requests: 100
+    })
+    s.http("http/slow", bench.Http {
+        url: "http://127.0.0.1:18081/ok", body: "ok", status: 200,
+        server: ["./out/web_server", "18081", "ok", "200", "2000"],
+        ready: "/health", concurrency: 4, requests: 100
+    })
+    s.http("http/occupied", bench.Http {
+        url: "http://127.0.0.1:18081/ok", body: "ok", status: 200,
+        server: ["./out/web_server", "18081"], ready: "/health", concurrency: 4, requests: 100
+    })
+    s.describe("math") { b =>
+        b.each([32u64]) { c, size =>
+            c.fixture("sum", bench.Fixture<u64, Vec<u64>, u64> {
+                param: size + 1, batch: 128, setup: setup, validate: check, teardown: .Some(release)
+            }) { values => sum(mut values) }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, bench.UsageSys } {
+        bench.cli(define)
+    }
+}

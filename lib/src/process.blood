@@ -102,7 +102,9 @@ priv fn signal_errno(pid: i32, sig: i32) -> i32 needs { std.sys.ProcSys } {
 priv fn group_state(pgid: i64) -> GroupState needs { std.sys.ProcSys } {
     if pgid <= 1i64 || pgid > 2147483647i64 { return GroupState.ProbeFailed }
     let code = signal_errno(0i32 - pgid.to_i32(), 0)
-    if code == 0i32 {
+    // Darwin can return EPERM during the brief interval between killing the
+    // last descendant and its reaping. Keep waiting for ESRCH within budget.
+    if code == 0i32 || (std.os.macos() && code == std.os.EPERM) {
         GroupState.Present
     } else if code == std.os.ESRCH {
         GroupState.Gone

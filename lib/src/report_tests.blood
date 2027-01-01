@@ -1,5 +1,12 @@
 namespace bench
 
+test "a zero-tick sample is invalid rather than a speedup" {
+    let sample = empty()
+    sample.operations = 1
+    let row = observe("base", 0, false, false, move sample)
+    assert(row.sample.error.contains("clock resolution"))
+}
+
 test "failed half excludes its matched partner, preserving raw evidence" {
     let c = Case { id: "pair", kind: "command" }
     let a = empty()

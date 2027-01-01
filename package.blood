@@ -2,6 +2,6 @@ Package {
     name: "cli"
     ffi: Ffi {}
     entry: "cli.main"
-    src: "cli"
+    src: "examples/suite"
     deps: [Dep { name: "bench", allow_ffi: true }]
 }

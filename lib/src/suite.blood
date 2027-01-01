@@ -1,0 +1,228 @@
+namespace bench
+
+pub struct Command {
+    pub program: str
+    pub args: Vec<str> = []
+    pub status: u8 = 0
+    pub stdout: Option<str> = .None
+}
+
+pub struct Http {
+    pub url: str
+    pub body: str
+    pub status: u64 = 200
+    pub server: Vec<str> = []
+    pub ready: str = "/"
+    pub concurrency: u64 = 1
+    pub requests: u64 = 100
+}
+
+// Only the typed registration functions construct these internal records.
+@derive(std.Hash)
+priv struct Case {
+    id: str
+    kind: str
+    argv: Vec<str> = []
+    status: u64 = 0
+    stdout: Option<str> = .None
+    url: str = ""
+    ready: str = "/"
+    body: str = ""
+    concurrency: u64 = 1
+    requests: u64 = 100
+    batch: u64 = 1
+    fixture: str = ""
+}
+
+pub struct Suite {
+    pub warmup: u64 = 1
+    pub repeats: u64 = 6
+    pub timeout_ms: u64 = 5000
+    pub conditions: str = ""
+    priv entries: Vec<Case> = []
+    priv selected: str = ""
+    priv expected_fixture: str = ""
+    priv expected_batch: u64 = 0
+    priv reply: Option<Reply> = .None
+    priv error: str = ""
+    priv prefix: str = ""
+    priv suffix: str = ""
+    priv params: str = ""
+}
+
+pub struct Targets {
+    pub base: str = ""
+    pub head: Option<str> = .None
+    pub base_rev: str = ""
+    pub head_rev: str = ""
+    pub build: str = ""
+}
+
+pub fn Suite.new() -> Suite { Suite {} }
+
+pub fn Suite.describe(mut s: Suite, name: str, body: (mut Suite) -> ()) {
+    if name.trim().is_empty() {
+        s.error = "empty group name"
+        return
+    }
+    let outer = s.prefix.clone()
+    s.prefix.push("$name/")
+    if s.selected.is_empty() || s.selected.starts_with(s.prefix) { body(mut s) }
+    s.prefix = outer
+}
+
+pub fn Suite.each_named<C: std.Hash>(mut s: Suite, inputs: [C], label: C -> str, body: (mut Suite, C) -> ()) {
+    if inputs.len() == 0 {
+        s.error = "empty parameter list"
+        return
+    }
+    let outer = s.suffix.clone()
+    let params = s.params.clone()
+    for c in inputs {
+        let part = label(c)
+        if part.trim().is_empty() {
+            s.error = "empty parameter label"
+            break
+        }
+        s.suffix = "$outer/$part"
+        s.params = "$params/${std.Hash.hash(c)}"
+        if s.selected.is_empty() || s.selected.ends_with(s.suffix) || s.selected.contains("${s.suffix}/") {
+            body(mut s, c)
+        }
+    }
+    s.suffix = outer
+    s.params = params
+}
+
+pub fn Suite.each<C: std.Hash + std.Show>(mut s: Suite, inputs: [C], body: (mut Suite, C) -> ()) {
+    s.each_named(inputs, { c => std.text.show(c) }, body)
+}
+
+priv fn case_id(mut s: Suite, name: str) -> str {
+    if name.trim().is_empty() { s.error = "empty benchmark name" }
+    "${s.prefix}$name${s.suffix}"
+}
+
+pub fn Suite.command(mut s: Suite, name: str, cmd: Command) {
+    let id = case_id(mut s, name)
+    let argv: Vec<str> = [cmd.program.clone()]
+    argv.append_cloned(cmd.args)
+    s.entries.push(Case {
+        id, kind: "command", argv, status: cmd.status.to_u64(), stdout: cmd.stdout.clone()
+    })
+}
+
+pub fn Suite.http(mut s: Suite, name: str, h: Http) {
+    let id = case_id(mut s, name)
+    s.entries.push(Case {
+        id, kind: "http", argv: h.server.clone(), url: h.url.clone(), ready: h.ready.clone(),
+        body: h.body.clone(), status: h.status, requests: h.requests, concurrency: h.concurrency
+    })
+}
+
+@derive(Copy)
+pub struct Fixture<C, F, R> {
+    pub param: C
+    pub batch: u64 = 128
+    pub setup: fn(move C) -> F
+    pub validate: fn(C, view F, view R) -> str
+    pub teardown: Option<fn(C, view F) -> ()> = .None
+}
+
+priv fn native_case(mut s: Suite, name: str, batch: u64, key: str, execute: () -> Sample) {
+    let id = case_id(mut s, name)
+    let input = "${s.params}:$key"
+    let fixture = "${std.Hash.hash(input)}"
+    if s.selected == id && s.reply.is_none() {
+        let sample = empty()
+        if !s.expected_fixture.is_empty() && s.expected_fixture != fixture {
+            sample.error = "worker fixture mismatch"
+        } else if (s.expected_batch != 0 && s.expected_batch != batch) || batch == 0 || batch > 1000000 {
+            sample.error = "worker batch mismatch"
+        } else {
+            sample = execute()
+        }
+        s.reply = .Some(Reply { id: id.clone(), fixture: fixture.clone(), sample })
+    }
+    s.entries.push(Case { id, kind: "native", fixture, batch })
+}
+
+/// A small batch amortizes clock overhead; returned values are consumed after timing.
+pub fn Suite.bench<R: std.Hash>(mut s: Suite, name: str, body: () -> R) {
+    native_case(mut s, name, 128, "simple") {
+        measure((), 128, { _ => () }, { _ => body() }, { _, _, _ => "" }, { _, _ => () })
+    }
+}
+
+pub fn Suite.fixture<C: std.Hash + std.Clone + std.Storable, F: std.Storable, R: std.Hash>(
+    mut s: Suite, name: str, options: Fixture<C, F, R>, body: (mut F) -> R,
+) {
+    native_case(mut s, name, options.batch, "${std.Hash.hash(options.param)}") {
+        let setup = options.setup
+        let check = options.validate
+        measure(options.param, options.batch,
+            { _ => setup(options.param.clone()) }, body,
+            { input, f, r => check(input, f, r).clone() },
+            { input, f => if options.teardown.clone() is .Some(drop) { drop(input, f) } })
+    }
+}
+
+priv fn endpoint(c: Case, target: str) -> str {
+    if !c.argv.is_empty() || target.is_empty() { return c.url.clone() }
+    if target.contains("/") || target.contains("?") || target.contains("#") || target.contains("\\") || target.contains("@") {
+        return ""
+    }
+    let (parsed, _) = prepare_target(c.url, c.ready)
+    let .Some(addr) = parsed else { return "" }
+    "http://$target${addr.path}"
+}
+
+priv fn case_error(c: Case, targets: Targets) -> str {
+    if c.id.trim().is_empty() || c.id.contains("\n") || c.id.contains("\r") || c.id.contains("\0") {
+        return "invalid case ID"
+    }
+    if c.kind == "native" {
+        if c.batch == 0 || c.batch > 1000000 { return "expected batch 1..1000000" }
+        return ""
+    }
+    if !c.argv.is_empty() && c.argv[0].is_empty() { return "empty program" }
+    for arg in c.argv {
+        if arg.contains("\0") { return "NUL in argv" }
+    }
+    if c.kind == "http" {
+        if !c.ready.starts_with("/") || c.ready.contains("#") { return "invalid readiness path" }
+        if c.status < 100 || c.status > 599 { return "invalid HTTP status" }
+        if c.concurrency == 0 || c.concurrency > 128 || c.requests < c.concurrency || c.requests > 100000 {
+            return "expected 1..128 workers and concurrency..100000 requests"
+        }
+        let (_, error) = prepare_target(endpoint(c, targets.base), c.ready)
+        if !error.is_empty() { return error }
+        if targets.head is .Some(h) {
+            let (_, err) = prepare_target(endpoint(c, h), c.ready)
+            if !err.is_empty() { return err }
+        }
+    }
+    ""
+}
+
+pub fn validate(s: Suite, targets: Targets) -> str {
+    if !s.error.is_empty() { return s.error.clone() }
+    if targets.head.is_none() && !targets.head_rev.is_empty() { return "--head-rev requires --head" }
+    if s.entries.is_empty() { return "no matching benchmarks" }
+    if s.timeout_ms == 0 || s.timeout_ms > 3600000 { return "timeout_ms must be 1..3600000" }
+    if s.warmup > 100 || s.repeats == 0 || s.repeats > 1000 { return "expected 0..100 warmups and 1..1000 repeats" }
+    if targets.head is .Some(h) {
+        if s.repeats % 2 != 0 { return "paired runs need even repeats" }
+        if h == targets.base || h.is_empty() || targets.base.is_empty() { return "expected two distinct targets" }
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for c in s.entries {
+        if !seen.insert(c.id.clone()) { return "duplicate ID: ${c.id}" }
+        let err = case_error(c, targets)
+        if !err.is_empty() { return "${c.id}: $err" }
+        if !targets.base.is_empty() && (c.kind != s.entries[0].kind || c.argv.is_empty() != s.entries[0].argv.is_empty()) {
+            return "use --filter to select one target type"
+        }
+    }
+    ""
+}
