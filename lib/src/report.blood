@@ -1,6 +1,6 @@
 namespace deltick
 
-priv const TOOL: str = "deltick/0.1.0"
+priv const TOOL: str = "deltick/0.1.1"
 priv const LEGACY_TOOL: str = "blood-bench/0.1.0"
 
 @derive(std.Json)

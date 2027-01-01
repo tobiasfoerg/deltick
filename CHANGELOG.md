@@ -1,3 +1,7 @@
+## v0.1.1
+
+- fix(linux): exclude Darwin listener calls before lowering (#3) (aa1bb705115c610ca841b1cf85249a774eab0a88)
+
 ## v0.1.0
 
 - ci: test Deltick on Apple Silicon and gate release proposals and publication (c58e7ee5b0f36c54e40c5006fc3a903bbebfb25b)
