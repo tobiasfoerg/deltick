@@ -59,8 +59,9 @@ disabled so merge commits and bare version subjects are rejected. Types:
 The subject is `type(optional-scope)!: description`. Use a lowercase scope,
 a lowercase initial subject, no trailing full stop and a header of at most
 100 characters. `!` and `BREAKING CHANGE:` or `BREAKING-CHANGE:` footers mark
-breaking changes; separate a body or footer from the header with a blank line
-and keep lines within 100 characters. For example:
+breaking changes; separate a body or footer from the header with a blank line.
+Body and footer line lengths are not limited, matching the previous Bloods
+configuration. For example:
 
 ```text
 feat(runner)!: replace timeout reporting

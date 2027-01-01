@@ -66,6 +66,9 @@ BREAKING-CHANGE: migrate to choice'
 check_message ok 'release title' 'chore(release): v0.2.0'
 check_message ok 'squash title' 'feat(api)!: replace report (#12)'
 check_message ok 'header at limit' "feat: $(repeat 94)"
+check_message ok 'long body line' "fix: short
+
+$(repeat 101)"
 check_message fail 'missing type' 'update picker'
 check_message fail 'unknown type' 'other(ui): change'
 check_message fail 'merge commit' "Merge branch 'main'"
@@ -76,9 +79,6 @@ check_message fail 'sentence subject' 'fix(scope): Some message'
 check_message fail 'full stop subject' 'fix: add timeout.'
 check_message fail 'header over limit' "feat: $(repeat 95)"
 check_message fail 'squash suffix overflow' "feat: $(repeat 89) (#12)"
-check_message fail 'body line over limit' "fix: short
-
-$(repeat 101)"
 
 expect ok 'plain title' sh "$validator" title 'fix(runner): retain timeout'
 expect ok 'squash title at limit' sh "$validator" title "feat: $(repeat 88)" 12

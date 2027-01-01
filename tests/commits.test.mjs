@@ -22,6 +22,7 @@ describe("commitlint shared rules", () => {
     ["release title", "chore(release): v0.2.0"],
     ["squash title with PR suffix", "feat(api)!: replace report (#12)"],
     ["header at limit", `feat: ${"x".repeat(headerLimit - 6)}`],
+    ["long body line", `fix: short\n\n${"x".repeat(headerLimit + 1)}`],
   ])("accepts %s", (_label, message) => {
     const result = commitlint(message);
     expect(result.status, result.stdout + result.stderr).toBe(0);
