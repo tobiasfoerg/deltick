@@ -79,6 +79,7 @@ priv fn persistent(mut s: bench.Suite) {
 }
 
 priv fn define(mut s: bench.Suite) {
+    s.command("parity", bench.Command { program: "/bin/echo" })
     s.describe("persistent", persistent)
     s.command("fail/status", bench.Command {
         program: "/bin/sh", args: ["-c", "exit 17"], stdout: .None, status: 17

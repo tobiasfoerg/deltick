@@ -1,6 +1,14 @@
 namespace bench
 
-priv const USAGE: str = "Usage: blood-bench [OPTIONS]                       Execute the compiled suite\n       blood-bench check [OPTIONS]                 Validate and list cases\n       blood-bench compare --base A --head B [OPTIONS]\nOptions: --filter TEXT --base TARGET --head TARGET --warmup N --repeats N --timeout-ms N --base-rev ID --head-rev ID --build LABEL --json --help\nExternal HTTP listener snapshots (macOS loopback): --base-pid PID --head-pid PID"
+priv const USAGE: str = "Usage: blood-bench [OPTIONS]                       Execute the compiled suite\n       blood-bench check [OPTIONS]                 Validate and list cases\n       blood-bench compare --base A --head B [OPTIONS]\n       blood-bench render FILE --markdown|--junit\nOptions: --filter TEXT --base TARGET --head TARGET --warmup N --repeats N --timeout-ms N --base-rev ID --head-rev ID --build LABEL --help\nOutput: --json | --markdown | --junit\nEvidence: --save-baseline FILE | --baseline FILE, --max-regression-pct N, --budgets FILE\nExternal HTTP listener snapshots (macOS loopback): --base-pid PID --head-pid PID"
+
+priv const MAX_BASELINE: u64 = 16777216
+
+priv fn read_json<T: std.Json>(path: str, limit: u64) -> Option<T> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, limit) else { return .None }
+    let .Ok(value) = try std.json.decode_bytes<T>(bytes.view_of()) else { return .None }
+    .Some(value)
+}
 
 priv fn reject(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(message)
@@ -21,6 +29,12 @@ priv fn select_cases(mut s: Suite, filter: str) {
 pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
     let args = std.os.args()
     let verb = if args.is_empty() { "" } else { args[0].clone() }
+    if verb == "render" {
+        if args.len() != 3 || (args[2] != "--markdown" && args[2] != "--junit") { return reject(USAGE) }
+        let .Some(report) = read_json<Report>(args[1], 134217728) else { return reject("invalid report JSON") }
+        if report.tool != "blood-bench/0.1.0" { return reject("unsupported report") }
+        return print_result(if args[2] == "--markdown" { markdown(report) } else { junit(report) }, 0)
+    }
     if args.len() == 4 && args[0] == "__sample" {
         let batch = std.num.parse_u64(args[3]) ?? 0
         if args[1].is_empty() || args[2].is_empty() || batch == 0 { return 2 }
@@ -30,17 +44,25 @@ pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSy
     if !args.is_empty() && !explicit && !verb.starts_with("-") {
         return reject("unknown command: $verb\n$USAGE")
     }
-    if args.contains("--help") || verb == "-h" { return print_result("$USAGE\n", 0) }
+    if args.contains("--help") || verb == "-h" { return print_result("$USAGE\nLinux: --hw (inherited user counters), --pin CPU (require affinity)\n", 0) }
     let suite = Suite.new()
     define(mut suite)
     let targets = Targets {}
-    let json = false
+    let format = ""
+    let save = ""
+    let baseline = ""
+    let budgets = ""
+    let limit: Option<u64> = .None
     let flags: std.Set<str> = std.Set.new()
     let i: u64 = if explicit { 1 } else { 0 }
     while i < args.len() {
         let flag = args[i]
         if !flags.insert(flag.clone()) { return reject("duplicate flag: $flag") }
-        if flag == "--json" { json = true }
+        if flag == "--json" || flag == "--markdown" || flag == "--junit" {
+            if !format.is_empty() { return reject("select one output format") }
+            format = flag.clone()
+        }
+        else if flag == "--hw" { targets.hardware = true }
         else {
             i += 1
             if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return reject(USAGE) }
@@ -57,6 +79,19 @@ pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSy
                 "--base-rev" => targets.base_rev = value,
                 "--head-rev" => targets.head_rev = value,
                 "--build" => targets.build = value,
+                "--pin" => {
+                    let cpu = std.num.parse_u64(value) ?? 1024
+                    if cpu >= 1024 { return reject("expected CPU index 0..1023") }
+                    targets.pin_cpu = .Some(cpu)
+                },
+                "--save-baseline" => save = value,
+                "--baseline" => baseline = value,
+                "--budgets" => budgets = value,
+                "--max-regression-pct" => {
+                    let pct = std.num.parse_u64(value) ?? 10001
+                    if pct > 10000 { return reject("expected integer regression limit 0..10000") }
+                    limit = .Some(pct)
+                },
                 "--warmup" => suite.warmup = std.num.parse_u64(value) ?? std.u64.MAX,
                 "--repeats" => suite.repeats = std.num.parse_u64(value) ?? 0,
                 "--timeout-ms" => suite.timeout_ms = std.num.parse_u64(value) ?? 0,
@@ -68,16 +103,47 @@ pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSy
     if verb == "compare" && (targets.base.is_empty() || targets.head.is_none()) {
         return reject("compare requires --base and --head")
     }
+    if !save.is_empty() && !baseline.is_empty() { return reject("cannot save and compare a baseline together") }
+    if targets.head.is_some() && (!save.is_empty() || !baseline.is_empty()) {
+        return reject("saved baselines require single-side measurements")
+    }
+    if limit.is_some() && baseline.is_empty() && targets.head.is_none() {
+        return reject("--max-regression-pct requires --baseline or a live comparison")
+    }
+    if verb == "check" && (!save.is_empty() || !baseline.is_empty() || limit.is_some() ||
+        format == "--markdown" || format == "--junit") { return reject("check accepts no measurement or report options") }
+    if !budgets.is_empty() {
+        let .Some(limits) = read_json<Vec<Budget>>(budgets, 1048576) else { return reject("invalid budgets file") }
+        let err = apply_budgets(mut suite, limits)
+        if !err.is_empty() { return reject(err) }
+    }
     let error = validate(suite, targets)
     if !error.is_empty() { return reject(error) }
     if verb == "check" {
         let ids: Vec<str> = []
         for c in suite.entries { ids.push(c.id.clone()) }
-        let text = if json { std.json.encode(ids) } else { std.text.join(ids, "\n") }
+        let text = if format == "--json" { std.json.encode(ids) } else { std.text.join(ids, "\n") }
         return print_result("$text\n", 0)
+    }
+    let saved: Option<Baseline> = .None
+    if !baseline.is_empty() {
+        saved = read_json<Baseline>(baseline, MAX_BASELINE)
+        if saved.is_none() { return reject("cannot read baseline: expected a bounded baseline JSON file") }
     }
     let result = try run(suite, targets)
     let .Ok(report) = result else { return reject("signal watcher failed") }
-    let out = if json { "${std.json.encode(report)}\n" } else { summary(report) }
+    evaluate(mut report, saved, limit)
+    if !save.is_empty() && report.ok {
+        let data = std.json.encode(snapshot(report))
+        if data.len() > MAX_BASELINE { return reject("baseline exceeds 16 MiB") }
+        let wrote = try std.sys.Fs.write_atomic(save, data)
+        if wrote.is_err() { return reject("cannot save baseline") }
+    }
+    let out = match format {
+        "--json" => "${std.json.encode(report)}\n",
+        "--markdown" => markdown(report),
+        "--junit" => junit(report),
+        _ => summary(report),
+    }
     print_result(out, if report.ok { 0 } else { 1 })
 }

@@ -1,0 +1,484 @@
+namespace bench
+
+// Markdown and JUnit renderers intentionally escape every string that comes
+// from a report. IDs, diagnostics and conditions are public report data, not
+// trusted markup.
+
+priv fn render_md(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8u64)
+    let have = false
+    let pending_space = false
+    for c: u32 in s.chars() {
+        let control = c < 32u32 || (c >= 127u32 && c <= 159u32) ||
+            c == 0x85u32 || c == 0x2028u32 || c == 0x2029u32
+        if control || c == 32u32 {
+            if have { pending_space = true }
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        if c == 92u32 { out.push("\\\\") }
+        else if c == 124u32 { out.push("\\|") }
+        else if c == 96u32 { out.push("\\`") }
+        else if c == 42u32 { out.push("\\*") }
+        else if c == 95u32 { out.push("\\_") }
+        else if c == 91u32 { out.push("\\[") }
+        else if c == 93u32 { out.push("\\]") }
+        else if c == 35u32 { out.push("\\#") }
+        else if c == 126u32 { out.push("\\~") }
+        else if c == 33u32 { out.push("\\!") }
+        else if c == 60u32 { out.push("&lt;") }
+        else if c == 62u32 { out.push("&gt;") }
+        else if c == 38u32 { out.push("&amp;") }
+        else { out.push_scalar(c) }
+        have = true
+    }
+    out
+}
+
+priv fn render_md_or_dash(s: str) -> str {
+    if s.is_empty() { "-" } else { render_md(s) }
+}
+
+priv fn render_xml(s: str, inline: bool) -> str {
+    let out = std.text.with_capacity(s.len() + 16u64)
+    for c: u32 in s.chars() {
+        if c == 38u32 { out.push("&amp;") }
+        else if c == 60u32 { out.push("&lt;") }
+        else if c == 62u32 { out.push("&gt;") }
+        else if c == 34u32 { out.push("&quot;") }
+        else if c == 39u32 { out.push("&apos;") }
+        else if c == 9u32 || c == 10u32 || c == 13u32 {
+            if inline {
+                if c == 9u32 { out.push("&#9;") }
+                else if c == 10u32 { out.push("&#10;") }
+                else { out.push("&#13;") }
+            } else { out.push_scalar(c) }
+        } else if c < 32u32 || (c >= 127u32 && c <= 159u32) ||
+            (c >= 0xD800u32 && c <= 0xDFFFu32) || c == 0xFFFEu32 || c == 0xFFFFu32 ||
+            c > 0x10FFFFu32 {
+            out.push_scalar(65533u32)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn render_xml_attr(s: str) -> str { render_xml(s, true) }
+priv fn render_xml_text(s: str) -> str { render_xml(s, false) }
+
+priv fn render_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn render_seconds(ns: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1000000000.0, 9)
+}
+
+priv fn render_add_sat(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn render_total_ns(item: ResultSet) -> u64 {
+    let total = 0u64
+    for row in item.observations {
+        total = render_add_sat(total, row.sample.ns)
+    }
+    total
+}
+
+priv fn render_spread_note(count: u64, mad: f64, iqr: f64) -> str {
+    if count < 6u64 { " sparse" }
+    else if iqr > 0.10 || mad > 0.08 { " noisy" }
+    else { "" }
+}
+
+priv fn render_spread_cell(data: Option<std.perf.stats.SpreadSummary>, ops: u64) -> str {
+    if data is .Some(s) {
+        let denom = if ops == 0u64 { 1u64 } else { ops }
+        let median = std.text.fmt_f64_fixed(s.median / denom.to_f64(), 2)
+        let mad = std.text.fmt_f64_fixed(s.relative_mad * 100.0, 1)
+        let note = render_spread_note(s.count, s.relative_mad, s.relative_iqr)
+        return "$median ns/op (n=${s.count}, MAD $mad%$note)"
+    }
+    "no valid measurements"
+}
+
+priv fn render_spread_detail(data: Option<std.perf.stats.SpreadSummary>, ops: u64) -> str {
+    if data is .Some(s) {
+        let denom = if ops == 0u64 { 1u64 } else { ops }
+        let median = std.text.fmt_f64_fixed(s.median / denom.to_f64(), 2)
+        let mad = std.text.fmt_f64_fixed(s.relative_mad * 100.0, 1)
+        let iqr = std.text.fmt_f64_fixed(s.relative_iqr * 100.0, 1)
+        let note = render_spread_note(s.count, s.relative_mad, s.relative_iqr)
+        return "n=${s.count}, median $median ns/op, relative MAD $mad%, relative IQR $iqr%$note"
+    }
+    "no valid measurements"
+}
+
+priv fn render_comparison_label(v: std.perf.stats.PerfVerdict) -> str {
+    match v {
+        .Faster { .. } => "faster",
+        .Slower { .. } => "slower",
+        .Inconclusive { reason, .. } => "inconclusive (${std.text.show(reason)})",
+    }
+}
+
+priv fn render_comparison_text(v: std.perf.stats.PerfVerdict) -> str {
+    let (lo, hi) = v.ci()
+    let ratio = std.text.fmt_f64_fixed(v.ratio(), 3)
+    let low = std.text.fmt_f64_fixed(lo, 3)
+    let high = std.text.fmt_f64_fixed(hi, 3)
+    let label = render_comparison_label(v)
+    "${ratio}x $label (95% CI ${low} to ${high})"
+}
+
+priv fn render_comparison_cell(cell: Option<std.perf.stats.PerfVerdict>) -> str {
+    if cell is .Some(v) { render_comparison_text(v) }
+    else { "no comparison" }
+}
+
+priv fn render_item_has_problem(item: ResultSet) -> bool {
+    if item.failed_samples > 0u64 || item.excluded_rounds > 0u64 { return true }
+    for row in item.observations {
+        if !row.sample.error.is_empty() { return true }
+        if !row.warmup && !row.included { return true }
+    }
+    false
+}
+
+priv fn render_failed(r: Report) -> bool {
+    if !r.ok || !r.error.is_empty() || !r.gate_errors.is_empty() { return true }
+    for item in r.results {
+        if render_item_has_problem(item) { return true }
+    }
+    false
+}
+
+pub fn markdown(r: Report) -> str {
+    let out = "# blood-bench report\n\n"
+    if render_failed(r) { out.push("**Result: FAIL**\n\n") }
+    else { out.push("**Result: PASS**\n\n") }
+
+    let started = std.time.format_rfc3339(std.time.Timestamp { ns: r.started_unix_ns })
+    let paired = r.head.is_some()
+    let head_target = render_md(r.head.clone() ?? "")
+
+    out.push("## Run metadata\n\n")
+    out.push("| Field | Value |\n")
+    out.push("| --- | --- |\n")
+    out.push("| Tool | ${render_md_or_dash(r.tool)} |\n")
+    out.push("| Compiler | ${render_md_or_dash(r.compiler)} |\n")
+    out.push("| Host | ${render_md(r.os)} / ${render_md(r.arch)}, ${r.cpus} CPUs |\n")
+    out.push("| Started | ${render_md(started)} (${r.started_unix_ns} ns since Unix epoch) |\n")
+    out.push("| Suite fingerprint | ${render_md_or_dash(r.suite_fingerprint)} |\n")
+    out.push("| Base target | ${render_md_or_dash(r.base)} |\n")
+    out.push("| Base revision | ${render_md_or_dash(r.base_rev)} |\n")
+    if paired { out.push("| Head target | $head_target |\n") }
+    else { out.push("| Head target | (single-version run) |\n") }
+    if paired { out.push("| Head revision | ${render_md_or_dash(r.head_rev)} |\n") }
+    out.push("| Build | ${render_md_or_dash(r.build)} |\n")
+    out.push("| Conditions | ${render_md_or_dash(r.conditions)} |\n")
+    out.push("| Timeout (ms) | ${r.timeout_ms} |\n")
+    out.push("| Warmup / repeats | ${r.warmup} / ${r.repeats} |\n")
+    out.push("| Allocations | ${render_md_or_dash(r.allocations)} |\n")
+
+    if !r.error.is_empty() || !r.gate_errors.is_empty() {
+        out.push("\n## Failures\n\n")
+        if !r.error.is_empty() { out.push("- Run error: ${render_md(r.error)}\n") }
+        for message in r.gate_errors {
+            out.push("- Gate failure: ${render_md(message)}\n")
+        }
+    }
+    if !r.warnings.is_empty() {
+        out.push("\n## Warnings\n\n")
+        for message in r.warnings {
+            out.push("- Warning: ${render_md(message)}\n")
+        }
+    }
+
+    out.push("\n## Results\n\n")
+    if r.results.is_empty() {
+        out.push("No results were recorded.\n")
+    } else {
+        if paired {
+            out.push("| Case | Kind | Status | Base time | Head time | Comparison | Failed | Excluded |\n")
+            out.push("| --- | --- | --- | --- | --- | --- | ---: | ---: |\n")
+        } else {
+            out.push("| Case | Kind | Status | Base time | Failed | Excluded |\n")
+            out.push("| --- | --- | --- | --- | ---: | ---: |\n")
+        }
+        for item in r.results {
+            let status = if render_item_has_problem(item) { "FAIL" } else { "OK" }
+            out.push("| ${render_md(item.id)} | ${render_md(item.kind)} | $status | ${render_spread_cell(item.base_ns, item.operations_per_sample)} |")
+            if paired {
+                out.push(" ${render_spread_cell(item.head_ns, item.operations_per_sample)} | ${render_comparison_cell(item.comparison)} |")
+            }
+            out.push(" ${item.failed_samples} | ${item.excluded_rounds} |\n")
+        }
+    }
+
+    if !r.results.is_empty() {
+        out.push("\n## Case details\n")
+        for item in r.results {
+            out.push("\n### ${render_md(item.id)}\n\n")
+            out.push("- Kind: ${render_md(item.kind)}\n")
+            out.push("- Scope: ${render_md_or_dash(item.scope)}\n")
+            out.push("- Fixture: ${render_md_or_dash(item.fixture)}\n")
+            out.push("- Operations per sample: ${item.operations_per_sample}\n")
+            out.push("- Concurrency: ${item.concurrency}\n")
+            out.push("- Keep-alive: ${render_bool(item.keep_alive)}\n")
+            out.push("- Warmup requests: ${item.warmup_requests}\n")
+            if item.regression is .Some(g) { out.push("- ${render_md(regression_line(g))}\n") }
+            for row in item.observations {
+                if row.included && row.correct_per_second is .Some(rate) {
+                    out.push("- ${render_md(row.side)} round ${row.round}: ${std.text.fmt_f64_fixed(rate, 2)} correct/s")
+                    if row.ttfb_p95_ns is .Some(t) { out.push(", TTFB p95 $t ns") }
+                    if row.p95_ns is .Some(t) { out.push(", completion p95 $t ns") }
+                    out.push("\n")
+                }
+            }
+            out.push("- Base time: ${render_spread_detail(item.base_ns, item.operations_per_sample)}\n")
+            if paired {
+                out.push("- Head time: ${render_spread_detail(item.head_ns, item.operations_per_sample)}\n")
+                if item.comparison is .Some(v) {
+                    out.push("- Comparison: ${render_comparison_text(v)}\n")
+                } else {
+                    out.push("- Comparison: no comparison\n")
+                }
+            }
+            out.push("- Failed samples: ${item.failed_samples}\n")
+            out.push("- Excluded rounds: ${item.excluded_rounds}\n")
+
+            let listed = false
+            for row in item.observations {
+                let has_error = !row.sample.error.is_empty()
+                let is_problem = has_error || (!row.warmup && !row.included)
+                if !is_problem { continue }
+                if !listed {
+                    out.push("\nFailed or excluded observations:\n\n")
+                    listed = true
+                }
+                out.push("- ${render_md(row.side)} round ${row.round}")
+                if row.warmup { out.push(" (warmup)") }
+                else if !row.included { out.push(" (excluded)") }
+                else { out.push(" (included)") }
+                if has_error { out.push(": ${render_md(row.sample.error)}\n") }
+                else { out.push(": excluded with its failed partner\n") }
+            }
+        }
+    }
+    out
+}
+
+priv fn render_first_error(item: ResultSet) -> str {
+    for row in item.observations {
+        if !row.sample.error.is_empty() { return row.sample.error.clone() }
+    }
+    ""
+}
+
+priv fn render_failure_message(item: ResultSet, first_error: str) -> str {
+    let text = "${item.failed_samples} failed samples, ${item.excluded_rounds} excluded rounds"
+    if !first_error.is_empty() { text.push(": $first_error") }
+    text
+}
+
+priv fn render_failure_body_xml(item: ResultSet) -> str {
+    let body = "failed_samples: ${item.failed_samples}\n"
+    body.push("excluded_rounds: ${item.excluded_rounds}\n")
+    let listed = false
+    for row in item.observations {
+        let has_error = !row.sample.error.is_empty()
+        if !has_error && (row.warmup || row.included) { continue }
+        listed = true
+        body.push("observation: side=")
+        body.push(render_xml_attr(row.side))
+        body.push(" round=${row.round} warmup=${render_bool(row.warmup)} included=${render_bool(row.included)}")
+        if has_error {
+            body.push(" error=")
+            body.push(render_xml_attr(row.sample.error))
+        } else {
+            body.push(" error=excluded with its failed partner")
+        }
+        body.push("\n")
+    }
+    if !listed { body.push("no individual observation detail recorded\n") }
+    body
+}
+
+priv fn render_result_out_xml(item: ResultSet) -> str {
+    let out = "case: "
+    out.push(render_xml_attr(item.id))
+    out.push("\nkind: ")
+    out.push(render_xml_attr(item.kind))
+    out.push("\nscope: ")
+    out.push(render_xml_attr(item.scope))
+    out.push("\nfixture: ")
+    out.push(render_xml_attr(item.fixture))
+    out.push("\noperations_per_sample: ${item.operations_per_sample}\n")
+    out.push("target_batch_ns: ${item.target_batch_ns}\n")
+    out.push("concurrency: ${item.concurrency}\n")
+    out.push("keep_alive: ${render_bool(item.keep_alive)}\n")
+    out.push("warmup_requests: ${item.warmup_requests}\n")
+    if item.regression is .Some(g) { out.push("${render_xml_text(regression_line(g))}\n") }
+    out.push("failed_samples: ${item.failed_samples}\n")
+    out.push("excluded_rounds: ${item.excluded_rounds}\n")
+    out.push("base: ")
+    out.push(render_xml_attr(render_spread_detail(item.base_ns, item.operations_per_sample)))
+    out.push("\nhead: ")
+    out.push(render_xml_attr(render_spread_detail(item.head_ns, item.operations_per_sample)))
+    out.push("\n")
+    if item.comparison is .Some(v) {
+        out.push("comparison: ")
+        out.push(render_xml_attr(render_comparison_text(v)))
+        out.push("\ncomparison_verdict: ")
+        out.push(render_xml_attr(render_comparison_label(v)))
+        let (lo, hi) = v.ci()
+        out.push("\ncomparison_ratio: ${std.text.fmt_f64_fixed(v.ratio(), 6)}\n")
+        out.push("comparison_ci_low: ${std.text.fmt_f64_fixed(lo, 6)}\n")
+        out.push("comparison_ci_high: ${std.text.fmt_f64_fixed(hi, 6)}\n")
+    } else {
+        out.push("comparison: none\n")
+    }
+    out
+}
+
+priv fn render_property(name: str, value: str) -> str {
+    let line = "      <property name=\""
+    line.push(render_xml_attr(name))
+    line.push("\" value=\"")
+    line.push(render_xml_attr(value))
+    line.push("\"/>\n")
+    line
+}
+
+pub fn junit(r: Report) -> str {
+    let cases = ""
+    let tests = 0u64
+    let failures = 0u64
+    let errors = 0u64
+    let total_ns = 0u64
+    let evidenced = false
+
+    for item in r.results {
+        tests += 1u64
+        let ns = render_total_ns(item)
+        total_ns = render_add_sat(total_ns, ns)
+        let time = render_seconds(ns)
+        cases.push("    <testcase classname=\"bench\" name=\"")
+        cases.push(render_xml_attr(item.id))
+        cases.push("\" time=\"")
+        cases.push(time)
+        cases.push("\">\n")
+        if render_item_has_problem(item) {
+            failures += 1u64
+            evidenced = true
+            let first_error = render_first_error(item)
+            let kind = if item.failed_samples > 0u64 { "failed_samples" }
+                else if item.excluded_rounds > 0u64 { "excluded_rounds" }
+                else { "observation" }
+            cases.push("      <failure type=\"")
+            cases.push(kind)
+            cases.push("\" message=\"")
+            cases.push(render_xml_attr(render_failure_message(item, first_error)))
+            cases.push("\">")
+            cases.push(render_failure_body_xml(item))
+            cases.push("</failure>\n")
+        }
+        cases.push("      <system-out>")
+        cases.push(render_result_out_xml(item))
+        cases.push("</system-out>\n")
+        cases.push("    </testcase>\n")
+    }
+
+    if !r.error.is_empty() {
+        tests += 1u64
+        errors += 1u64
+        evidenced = true
+        cases.push("    <testcase classname=\"bench.run\" name=\"run\" time=\"0.000000000\">\n")
+        cases.push("      <error type=\"run_error\" message=\"")
+        cases.push(render_xml_attr(r.error))
+        cases.push("\">")
+        cases.push(render_xml_text(r.error))
+        cases.push("</error>\n")
+        cases.push("    </testcase>\n")
+    }
+
+    let gate_index = 0u64
+    for message in r.gate_errors {
+        gate_index += 1u64
+        tests += 1u64
+        failures += 1u64
+        evidenced = true
+        cases.push("    <testcase classname=\"bench.gate\" name=\"gate ${gate_index}\" time=\"0.000000000\">\n")
+        cases.push("      <failure type=\"gate\" message=\"")
+        cases.push(render_xml_attr(message))
+        cases.push("\">")
+        cases.push(render_xml_text(message))
+        cases.push("</failure>\n")
+        cases.push("    </testcase>\n")
+    }
+
+    if !r.ok && !evidenced {
+        tests += 1u64
+        failures += 1u64
+        cases.push("    <testcase classname=\"bench.run\" name=\"report\" time=\"0.000000000\">\n")
+        cases.push("      <failure type=\"status\" message=\"report marked failed\">report.ok is false\n</failure>\n")
+        cases.push("    </testcase>\n")
+    }
+
+    let properties = "    <properties>\n"
+    properties.push(render_property("tool", r.tool))
+    properties.push(render_property("compiler", r.compiler))
+    properties.push(render_property("allocations", r.allocations))
+    properties.push(render_property("os", r.os))
+    properties.push(render_property("arch", r.arch))
+    properties.push(render_property("cpus", "${r.cpus}"))
+    properties.push(render_property("started_unix_ns", "${r.started_unix_ns}"))
+    let started = std.time.format_rfc3339(std.time.Timestamp { ns: r.started_unix_ns })
+    properties.push(render_property("started", started))
+    properties.push(render_property("suite_fingerprint", r.suite_fingerprint))
+    properties.push(render_property("conditions", r.conditions))
+    properties.push(render_property("base", r.base))
+    properties.push(render_property("head", r.head.clone() ?? ""))
+    properties.push(render_property("base_rev", r.base_rev))
+    properties.push(render_property("head_rev", r.head_rev))
+    properties.push(render_property("build", r.build))
+    properties.push(render_property("timeout_ms", "${r.timeout_ms}"))
+    properties.push(render_property("warmup", "${r.warmup}"))
+    properties.push(render_property("repeats", "${r.repeats}"))
+    properties.push(render_property("ok", render_bool(r.ok)))
+    properties.push(render_property("error", r.error))
+    properties.push(render_property("gate_errors", "${r.gate_errors.len()}"))
+    properties.push(render_property("warnings", "${r.warnings.len()}"))
+    let warning_index = 0u64
+    for message in r.warnings {
+        warning_index += 1u64
+        properties.push(render_property("warning.${warning_index}", message))
+    }
+    properties.push("    </properties>\n")
+
+    let total_time = render_seconds(total_ns)
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    xml.push("<testsuites name=\"blood-bench\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"0\" time=\"$total_time\">\n")
+    xml.push("  <testsuite name=\"blood-bench\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"0\" time=\"$total_time\" timestamp=\"")
+    xml.push(render_xml_attr(started))
+    xml.push("\">\n")
+    xml.push(properties)
+    xml.push(cases)
+    if !r.warnings.is_empty() {
+        xml.push("    <system-out>")
+        for message in r.warnings {
+            xml.push("WARNING: ")
+            xml.push(render_xml_attr(message))
+            xml.push("\n")
+        }
+        xml.push("</system-out>\n")
+    }
+    xml.push("  </testsuite>\n</testsuites>\n")
+    xml
+}

@@ -1,0 +1,211 @@
+namespace bench
+
+priv fn render_test_sample(ns: u64, operations: u64, error: str) -> Sample {
+    let s = empty()
+    s.ns = ns
+    s.operations = operations
+    s.error = error.clone()
+    s
+}
+
+priv fn render_test_row(side: str, round: u64, warmup: bool, included: bool, ns: u64, error: str) -> Observation {
+    Observation {
+        side: side.clone(), round, warmup, included,
+        sample: render_test_sample(ns, 1, error)
+    }
+}
+
+priv fn render_test_result(id: str, kind: str) -> ResultSet {
+    ResultSet {
+        id: id.clone(), kind: kind.clone(), scope: "command lifecycle",
+        fixture: "fixture-fp", operations_per_sample: 1,
+        concurrency: 1
+    }
+}
+
+priv fn render_test_spread(count: u64, median: f64, mad: f64, iqr: f64) -> std.perf.stats.SpreadSummary {
+    std.perf.stats.SpreadSummary {
+        count: count, median: median, relative_mad: mad, relative_iqr: iqr
+    }
+}
+
+priv fn render_test_report() -> Report {
+    Report {
+        os: "macOS", arch: "arm64", cpus: 8,
+        started_unix_ns: 1700000000000000000, suite_fingerprint: "fingerprint",
+        conditions: "quiet host", base: "/opt/base", head: .None,
+        base_rev: "base-rev", head_rev: "head-rev", build: "release",
+        timeout_ms: 5000, warmup: 1, repeats: 2
+    }
+}
+
+test "markdown renders metadata gates warnings and comparisons" {
+    let r = render_test_report()
+    r.head = .Some("/opt/head")
+    let item = render_test_result("math/sum/32", "native")
+    item.operations_per_sample = 128
+    item.scope = "worker lifecycle"
+    item.base_ns = .Some(render_test_spread(6, 1000.0, 0.01, 0.02))
+    item.head_ns = .Some(render_test_spread(6, 800.0, 0.01, 0.02))
+    item.comparison = .Some(std.perf.stats.PerfVerdict.Faster { ratio: 1.25, ci_lo: 1.1, ci_hi: 1.4 })
+    item.observations.push(render_test_row("base", 0, false, true, 1000, ""))
+    r.results.push(move item)
+    r.gate_errors.push("latency gate exceeded")
+    r.warnings.push("sparse tail")
+
+    let md = markdown(r)
+    assert(md.starts_with("# blood-bench report"))
+    assert(md.contains("**Result: FAIL**"))
+    assert(md.contains("| Base target | /opt/base |"))
+    assert(md.contains("| Head target | /opt/head |"))
+    assert(md.contains("math/sum/32"))
+    assert(md.contains("latency gate exceeded"))
+    assert(md.contains("sparse tail"))
+    assert(md.contains("## Failures") && md.contains("## Warnings"))
+    assert(md.contains("faster"))
+    assert(md.contains("1.250x"))
+    assert(md.contains("Head time: n=6, median 6.25 ns/op"))
+
+    let xml = junit(r)
+    assert(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
+    assert(xml.contains("tests=\"2\" failures=\"1\" errors=\"0\""))
+    assert(xml.contains("<testcase classname=\"bench\" name=\"math/sum/32\" time=\"0.000001000\">"))
+    assert(xml.contains("comparison_verdict: faster"))
+    assert(xml.contains("comparison_ratio: 1.250000"))
+    assert(xml.contains("<failure type=\"gate\" message=\"latency gate exceeded\">"))
+    assert(xml.contains("name=\"warning.1\" value=\"sparse tail\""))
+    assert(xml.contains("WARNING: sparse tail"))
+    assert(!xml.contains("<failure type=\"comparison\""))
+}
+
+test "errors and excluded rounds are visible with partner evidence" {
+    let r = render_test_report()
+    r.head = .Some("/opt/head")
+    r.ok = false
+    let item = render_test_result("io/echo", "command")
+    item.failed_samples = 1
+    item.excluded_rounds = 1
+    item.observations.push(render_test_row("base", 0, false, false, 100, "command timed out"))
+    item.observations.push(render_test_row("head", 0, false, false, 0, ""))
+    r.results.push(move item)
+
+    let md = markdown(r)
+    assert(md.contains("**Result: FAIL**"))
+    assert(md.contains("command timed out"))
+    assert(md.contains("excluded with its failed partner"))
+    assert(md.contains("- Failed samples: 1"))
+    assert(md.contains("- Excluded rounds: 1"))
+    assert(md.contains("| io/echo | command | FAIL |"))
+
+    let xml = junit(r)
+    assert(xml.contains("tests=\"1\" failures=\"1\" errors=\"0\""))
+    assert(xml.contains("<failure type=\"failed_samples\" message=\"1 failed samples, 1 excluded rounds: command timed out\">"))
+    assert(xml.contains("observation: side=base round=0 warmup=false included=false error=command timed out"))
+    assert(xml.contains("observation: side=head round=0 warmup=false included=false error=excluded with its failed partner"))
+}
+
+test "hostile report strings are escaped in markdown and XML" {
+    let r = render_test_report()
+    let hostile = "a|b\n<script>alert('x')</script> & `code` *bold* [link](x)"
+    hostile.push(std.text.from_scalar(1u32))
+    r.conditions = hostile.clone()
+    r.error = "run<&>\nnext"
+    r.gate_errors.push("gate | <bad> & \"q\"")
+    r.warnings.push("warn\n| <w>")
+    let item = render_test_result("case|<id>", "native")
+    item.scope = "scope\n<script>"
+    item.observations.push(render_test_row("base", 0, false, true, 10, "err <x> & \"y\""))
+    r.results.push(move item)
+
+    let md = markdown(r)
+    assert(md.contains("&lt;script&gt;"))
+    assert(md.contains("&amp;"))
+    assert(!md.contains("<script>"))
+    assert(md.contains("a\\|b"))
+    assert(md.contains("\\`code\\`"))
+    assert(md.contains("\\*bold\\*"))
+    assert(md.contains("\\[link\\]"))
+    assert(!md.contains(std.text.from_scalar(1u32)))
+    assert(md.contains("gate \\| &lt;bad&gt; &amp;"))
+    assert(md.contains("case\\|&lt;id&gt;"))
+
+    let xml = junit(r)
+    assert(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
+    assert(xml.contains("&lt;script&gt;"))
+    assert(xml.contains("&amp;"))
+    assert(xml.contains("&quot;"))
+    assert(!xml.contains("<script>"))
+    assert(!xml.contains(std.text.from_scalar(1u32)))
+    assert(xml.contains(std.text.from_scalar(65533u32)))
+    assert(xml.contains("&#10;"))
+    assert(xml.contains("name=\"case|&lt;id&gt;\""))
+    assert(xml.contains("message=\"run&lt;&amp;&gt;&#10;next\""))
+}
+
+test "warnings stay non-fatal and slower comparison is reported not failed" {
+    let r = render_test_report()
+    r.head = .Some("/opt/head")
+    let item = render_test_result("math/copy", "native")
+    item.base_ns = .Some(render_test_spread(6, 1000.0, 0.01, 0.02))
+    item.head_ns = .Some(render_test_spread(6, 1250.0, 0.01, 0.02))
+    item.comparison = .Some(std.perf.stats.PerfVerdict.Slower { ratio: 0.8, ci_lo: 0.7, ci_hi: 0.9 })
+    item.observations.push(render_test_row("base", 0, false, true, 1000, ""))
+    item.observations.push(render_test_row("head", 0, false, true, 1250, ""))
+    r.results.push(move item)
+    r.warnings.push("careful")
+
+    let md = markdown(r)
+    assert(md.contains("**Result: PASS**"))
+    assert(!md.contains("## Failures"))
+    assert(md.contains("slower"))
+    assert(md.contains("0.800x"))
+    assert(md.contains("careful"))
+
+    let xml = junit(r)
+    assert(xml.contains("tests=\"1\" failures=\"0\" errors=\"0\""))
+    assert(xml.contains("comparison_verdict: slower"))
+    assert(xml.contains("warning.1"))
+    assert(!xml.contains("<failure"))
+    assert(!xml.contains("<error"))
+}
+
+test "inconclusive comparisons include their reason" {
+    let r = render_test_report()
+    r.head = .Some("/opt/head")
+    let item = render_test_result("math/noisy", "native")
+    item.observations.push(render_test_row("base", 0, false, true, 100, ""))
+    item.observations.push(render_test_row("head", 0, false, true, 105, ""))
+    item.comparison = .Some(std.perf.stats.PerfVerdict.Inconclusive {
+        ratio: 1.05, ci_lo: 0.95, ci_hi: 1.15,
+        reason: std.perf.stats.InconclusiveReason.OverlappingCi
+    })
+    r.results.push(move item)
+
+    let md = markdown(r)
+    assert(md.contains("inconclusive") && md.contains("OverlappingCi"))
+    assert(md.contains("1.050x"))
+
+    let xml = junit(r)
+    assert(xml.contains("comparison_verdict: inconclusive") && xml.contains("OverlappingCi"))
+    assert(xml.contains("tests=\"1\" failures=\"0\""))
+}
+
+test "empty reports and bare ok failures remain valid output" {
+    let r = render_test_report()
+    let md = markdown(r)
+    assert(md.contains("**Result: PASS**"))
+    assert(md.contains("(single-version run)"))
+    assert(!md.contains("Head time:"))
+    assert(md.contains("No results were recorded."))
+
+    let xml = junit(r)
+    assert(xml.contains("tests=\"0\" failures=\"0\" errors=\"0\""))
+    assert(!xml.contains("<testcase"))
+
+    r.ok = false
+    let failed_md = markdown(r)
+    assert(failed_md.contains("**Result: FAIL**"))
+    let failed_xml = junit(r)
+    assert(failed_xml.contains("tests=\"1\" failures=\"1\" errors=\"0\""))
+    assert(failed_xml.contains("<failure type=\"status\""))
+}

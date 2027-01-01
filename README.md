@@ -23,7 +23,28 @@ blood build web_server.main --release -o out/web_server
 | `blood-bench [options]` | Execute the compiled suite. Use `--filter math/simple` for the pure microbenchmark. |
 | `blood-bench compare --base A --head B` | Require two targets and alternate their order. The same flags also work directly on the default invocation. |
 
-`--filter` selects a case-sensitive substring of an ID. An empty selection is an error. `--json` prints the selected IDs for `check` or one report for execution, including failed measurements. Diagnostics go to stderr. Exit codes: `0` success, `1` failed or cancelled run, `2` invalid input or infrastructure error. An inconclusive result or slowdown does not fail CI.
+`--filter` selects a case-sensitive substring of an ID. An empty selection is an error. `--json` prints the selected IDs for `check` or one report for execution, including failed measurements. Diagnostics go to stderr. Exit codes: `0` success, `1` failed or cancelled run, incompatible evidence or failed gate, `2` invalid arguments, unreadable/malformed files or infrastructure error. Performance gates are opt-in.
+
+### Save evidence and generate CI reports
+
+After the quickstart builds, run the same fixed-size fixture twice:
+
+```sh
+./out/blood-bench --filter math/sum/32 --repeats 12 --build release \
+  --save-baseline out/reference.json --base-rev before --json > out/before.json
+./out/blood-bench --filter math/sum/32 --repeats 12 --build release \
+  --baseline out/reference.json --base-rev after --max-regression-pct 5 --json > out/after.json
+./out/blood-bench render out/after.json --markdown > out/after.md
+./out/blood-bench render out/after.json --junit > out/after.xml
+```
+
+`--markdown`, `--junit` and `--json` select one output format. `render` reads an existing report from this build (regular file, up to 128 MiB) without registering cases or running a benchmark. Successful rendering exits 0 even for a failed report. Preserve the measurement exit code in CI. JUnit includes separate failures for `gate_errors`. `failed_samples` counts faulty measurements only.
+
+`--save-baseline FILE` atomically replaces a compact timing file only after a successful single-side run. `--baseline FILE` reads that format (up to 16 MiB), with current observations on `base`, `head` null and `schedule` set to `single`. Baselines and reports have distinct formats. Keep trusted references: the fingerprint detects accidental differences and does not authenticate data. Matching requires the same selected registrations, case order, actual batch sizes, compiler, host configuration, build label, conditions, warmup/repeat counts, timeout, budgets, hardware mode and affinity. A changed external HTTP authority also fails the comparison. Executable path overrides and revision labels may differ. Use fixed batches or disable calibration when saving a native baseline.
+
+`--max-regression-pct N` accepts an integer 0–10000 on a saved comparison or a live `compare`. Positive `regression.change_pct` means slower. A live run uses the median **head/base** time ratio across matched rounds. Independent runs use **current median / saved median**. The lower bound uses binomial order statistics: the largest zero-based rank `k` with `P(Binomial(n, 0.5) <= k) <= 0.05 / tails`. Live runs use one lower tail per case; independent runs divide a lower bound for current by an upper bound for saved, using two tails per case. This Bonferroni adjustment covers one invocation, assuming representative independent rounds. Repeated looks, thermal drift and correlated noise can invalidate that interpretation.
+
+The gate fails when the lower bound strictly exceeds the limit, or explicitly reports insufficient evidence when no rank qualifies. Twelve repeats suffice to form a bound for 24 cases. A passing gate does not prove equivalence. Without a limit, saved comparisons report the change without gating; live comparisons retain their descriptive `comparison` verdict below.
 
 ## Write a suite
 
@@ -108,7 +129,7 @@ Set these fields on `s` in `define`. The CLI can override the first three with `
 
 With calibration enabled, the first warmup uses 128 operations per side. The runner scales the count once from the slower side's duration, rounding up and clamping to 128–65536. All later batches use that same count on both sides. A failed pilot leaves the count at 128 and fails the run. `--warmup 0` skips calibration. The target is approximate: a short pilot can be noisy, and memory for stored results grows with the batch. Fixture, command and HTTP counts never change. The report records `target_batch_ns`, the measured `operations_per_sample` and the actual `sample.operations` for each warmup.
 
-Cases run serially. Each comparison round runs both sides, alternating base/head then head/base. The measured order restarts after warmup. A failed side excludes its whole pair; a failed warmup also fails the run. Raw observations retain order, side, round, warmup and inclusion flags. To measure a first invocation, use zero warmups and one single-version repeat. Each command, managed server and native worker gets a fresh process. Warmups may prime shared caches; no disk cache flushing, CPU pinning or external state reset is performed.
+Cases run serially. Each comparison round runs both sides, alternating base/head then head/base (`schedule: "ABBA"`). The measured order restarts after warmup. A failed side excludes its whole pair; a failed warmup also fails the run. Raw observations retain order, side, round, warmup and inclusion flags. To measure a first invocation, use zero warmups and one single-version repeat. Each command, managed server and native worker gets a fresh process. Warmups may prime shared caches. Disk caches and external state are left alone.
 
 ## Commands and HTTP services
 
@@ -125,11 +146,11 @@ s.describe("io") { b =>
 }
 ```
 
-Commands pass arguments directly to the OS. Exit `status` defaults to 0. Omit `stdout` to check only status. Stdin and stderr go to the null device. Stdout has a 16 MiB limit and uses Blood's lossy UTF-8 decoding. Elapsed time spans launch, stdout capture and observed child exit. Validation, group cleanup and reaping occur afterwards.
+Commands pass arguments directly to the OS. Exit `status` defaults to 0. `stdout` checks exact UTF-8 bytes. Omit it for status-only single runs or automatic byte-for-byte stdout comparison within each live pair, including warmup. Binary output is supported. Single-side saved comparisons need an explicit expectation for output validation. Stdin and stderr go to the null device. Stdout has a 16 MiB limit. Elapsed time spans launch, stdout capture and observed child exit. Validation, group cleanup and reaping occur afterwards.
 
 The example runs a local fixture on `127.0.0.1:18080`. Change both the port argument and URL if needed. With `server`, the runner checks the local address is available, launches a foreground server, waits for readiness, runs the load and stops its own process group. The bind check and child liveness checks reduce accidental attribution; they cannot prove who owns a socket if another process races startup. Omit `server` for an existing service. External services are never stopped.
 
-The client uses HTTP/1.1 GET against `localhost` or a numeric IP. No DNS, TLS, redirect following or decompression. The readiness path defaults to `/` and must return 200–399. Readiness uses a separate connection. Managed `startup_ns` measures launch to readiness. The timeout covers readiness, warmup requests and load together. Text cases check `status` (default 200) and the UTF-8 bytes of `body` (default empty). Set `content_type: .Some("text/plain")` to require exactly that header value, including any parameters, after trimming surrounding whitespace. Missing or duplicate expected headers fail.
+The client uses HTTP/1.1 against `localhost` or a numeric IP. No DNS, TLS, HTTP/2, redirect following or decompression. The readiness GET defaults to `/` and must return 200–399. Readiness uses a separate connection. Managed `startup_ns` measures launch to readiness. The timeout covers readiness, warmup requests and load together. Text cases check `status` (default 200) and the UTF-8 bytes of `body` (default empty). Set `content_type: .Some("text/plain")` to require exactly that header value, including any parameters, after trimming surrounding whitespace. Missing or duplicate expected headers fail.
 
 ### Binary and rotating requests
 
@@ -153,9 +174,27 @@ Lane `l` issues logical requests `l`, `l + concurrency`, … below `requests`. R
 
 `warmup_requests` (0–100000, default 0) runs a separate validated schedule **before each load**, including whole warmup rounds. A failed warmup invalidates the sample. Measured indices restart at zero, with fresh counters and latencies. Use `--warmup 0` for only the per-load warmup. `keep_alive` defaults to false. When enabled each lane retains its own HTTP/1.1 socket across requests and the warmup boundary, never across samples or targets. No pipelining or automatic retries. A `Connection: close` token, HTTP/1.0, EOF framing, hangup or failed validation prevents reuse. An unexpected disconnect can fail the next request.
 
-`sample.connections` and `sample.reused_requests` count measured attempts on fresh and retained connections respectively. A warmed load can open zero new connections. The client compares received bytes incrementally, including across chunk boundaries, and verifies the final length. Validation is timed; latencies measure completion of the full response. They do not measure first-byte latency. Limits: 16 MiB per body, 64 KiB initial headers, 1 MiB chunk framing, 32-byte hexadecimal size lines, 64 MiB total input paths and bytes per case. Plain chunked, Content-Length and close-delimited responses are supported. Avoid informational responses, chunk extensions and protocol upgrades.
+`sample.connections` and `sample.reused_requests` count measured attempts on fresh and retained connections respectively. A warmed load can open zero new connections. The client compares received bytes incrementally, including across chunk boundaries, and verifies the final length. Validation is timed. Limits: 16 MiB per body, 64 KiB initial response headers, 1 MiB chunk framing, 32-byte hexadecimal size lines, 64 MiB total input data per case. Plain chunked, Content-Length and close-delimited responses are supported. Avoid informational responses, chunk extensions and protocol upgrades.
+
+Each `HttpInput` accepts `method` (`GET` by default, also `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`), `request_body: Vec<u8>`, `headers` and `response_headers` (both `Vec<bench.HttpHeader>` with `name` and `value`). The client owns framing, connection and authority headers. Response assertions match a single occurrence by case-insensitive name and exact trimmed value. Use disposable data: requests run during warmup as well. This is a fixed-count closed-loop schedule, with no automatic state extraction or rate pacing.
+
+Try the [binary upload and chunked read scenario](tests/suite/main.blood) in two terminals. Stop the fixture yourself after the probe:
+
+```sh
+./out/web_server --persistent 18081
+```
+
+```sh
+blood build probe.main --release -o out/probe
+printf '[{"id":"persistent/scenario","max_p95_ns":50000000,"min_correct_per_second":1}]' > out/budgets.json
+./out/probe --filter persistent/scenario --budgets out/budgets.json --markdown
+```
+
+Set either limit directly on `bench.Http` or override both using `--budgets FILE` (up to 1 MiB). Each listed ID must match one selected HTTP case. Supply both integers; zero disables that limit. Every included observation on either side must meet both limits. Failures appear in `gate_errors` with side and round.
 
 `concurrency` sets 1–128 simultaneous connections (default 1). `requests` defaults to 100 and must be at least concurrency and at most 100000. The client counts only validated responses toward `correct_per_second`. Any error invalidates the sample. Unissued requests at timeout count as errors. Raw latencies include issued failures and span connection setup through validation. Per-sample p50, p95 and p99 use nearest rank. Fewer than 100 observations give little evidence for p99.
+
+Completion `p50_ns`, `p95_ns`, `p99_ns` and first-byte `ttfb_p50_ns`, `ttfb_p95_ns`, `ttfb_p99_ns` start at the same request attempt. TTFB ends when the client first reads response bytes; an attempt without bytes contributes only to completion. The first 4096 values of each series are retained in `sample.latency_ns` and `sample.ttfb_ns`, in completion order. `latency_histogram` and `ttfb_histogram` count all observations with sparse `{upper_ns, count}` buckets. When a series exceeds 4096, percentiles use inclusive bucket upper bounds (exact below 128 ns, at most 1.5625% above the observed rank otherwise).
 
 ## Reading the report
 
@@ -166,6 +205,9 @@ Lane `l` issues logical requests `l`, `l + concurrency`, … below `requests`. R
 Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, targets, conditions and a non-cryptographic fingerprint of selected registrations. They omit argv, expected bodies and captured output. IDs, target strings, conditions and validator diagnostics are public report data. Reports are buffered in memory; choose request and repeat counts accordingly.
 
 ## Resource and lifecycle limits
+
+- `environment` records CPU model, topology, OS/kernel, memory, affinity, load averages and available pressure signals before the run. Empty labels, null averages and zero sizes indicate unavailable data. `warnings` calls out load (one-minute average ≥0.5 per available CPU), throttling, pressure, sparse or noisy series and client saturation. These are diagnostics, including cumulative host counters, and do not determine the verdict.
+- Linux `--pin N` requests a permitted CPU (0–1023) on the runner thread, inherited by children. The runner verifies placement and restores the original mask. Unsupported or denied requests fail explicitly. `--hw` requests Linux user-space instructions, cycles, branch misses and cache misses in each observation's `hardware`. These cover the runner thread and inherited child activity across the sample lifecycle, including setup and teardown. External servers are outside this scope. Counters may be multiplexed; unavailable values are null. On macOS `--hw` warns and leaves `hardware` null.
 
 - `cpu_us` is user plus system CPU in microseconds. `peak_bytes` is peak resident memory. Commands, native workers and managed servers use `wait4` for the direct child over its lifetime, including startup and teardown. The OS may include children it waited for. This is not a process-tree total. External server metrics are unavailable.
 - For an external service, `--base-pid PID` and optionally `--head-pid PID` request separate read-only **listener** metrics. Use only a known, dedicated same-user listener bound to `127.0.0.1` on macOS. `sample.listener` is null by default, on unsupported platforms or when attribution fails. The runner checks the named process's listening socket and identity on both sides of the measured load. It never signals or reaps that process. The listener may be a proxy. `listener.cpu_us` is the process CPU delta between snapshots, including unrelated activity. `rss_before_bytes` and `rss_after_bytes` are resident sizes at those instants, not a peak. These measurements exclude child processes. External `sample.cpu_us` and `sample.peak_bytes` stay at `-1`.

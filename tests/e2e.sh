@@ -145,6 +145,17 @@ jq -e '
 # failed pairs.
 ln -s /bin/echo "$tmp/echo-base"
 ln -s /bin/echo "$tmp/echo-head"
+expect 1 probe_run compare --filter parity --base /bin/echo --head /usr/bin/true --warmup 0 --repeats 2 --json
+jq -e '(.ok | not) and .results[0].excluded_rounds == 2 and
+    all(.results[0].observations[]; .included == false)' "$tmp/report"
+expect 0 "$bench" --filter echo --hw --repeats 1 --json
+jq -e '.ok and .hardware_requested and .schedule == "single" and .environment.available_cpus > 0' "$tmp/report"
+if [ "$(uname -s)" = Darwin ]; then
+    jq -e '.environment.affinity == "unavailable" and
+      .results[0].observations[0].hardware == null and any(.warnings[]; contains("hardware counters unavailable"))' "$tmp/report"
+    expect 1 "$bench" --filter echo --pin 0 --json
+    jq -e '(.ok | not) and (.results | length) == 0 and (.error | contains("Linux"))' "$tmp/report"
+fi
 expect 0 "$bench" compare --filter echo --base "$tmp/echo-base" --head "$tmp/echo-head" \
     --warmup 0 --repeats 6 --base-rev a --head-rev b --build release --json
 jq -e --arg base "$tmp/echo-base" --arg head "$tmp/echo-head" '
@@ -156,6 +167,34 @@ jq -e --arg base "$tmp/echo-base" --arg head "$tmp/echo-head" '
     ([.results[0].observations[] | select(.included) | .side][0:4] == ["base", "head", "head", "base"])
 ' "$tmp/report"
 
+cp "$tmp/report" "$tmp/pair.json"
+expect 0 "$bench" render "$tmp/pair.json" --markdown
+grep -q 'io/echo' "$tmp/report"
+expect 0 "$bench" render "$tmp/pair.json" --junit
+grep -q '<testcase' "$tmp/report"
+expect 2 "$bench" --json --markdown 2>"$tmp/err"
+expect 2 "$bench" --max-regression-pct 5 2>"$tmp/err"
+expect 2 "$bench" compare --base x --head y --max-regression-pct 0.1 2>"$tmp/err"
+expect 0 "$bench" --filter echo --base "$tmp/echo-base" --repeats 12 --save-baseline "$tmp/base.json" --base-rev old --json
+expect 0 "$bench" --filter echo --base "$tmp/echo-head" --repeats 12 --baseline "$tmp/base.json" --json
+jq -e '.ok and .baseline_rev == "old" and (.results[0].regression.method | contains("independent"))' "$tmp/report"
+printf '{not-json' >"$tmp/bad.json"
+expect 2 "$bench" --filter echo --baseline "$tmp/bad.json" 2>"$tmp/err"
+expect 2 "$bench" render "$tmp/bad.json" --junit 2>"$tmp/err"
+for mutation in '.cases=[]' '.cases[0].ns[0]=0' '.cases[0].id="other"' '.cases[0].operations=7' '.context="stale"'; do
+    jq "$mutation" "$tmp/base.json" >"$tmp/bad.json"
+    expect 1 "$bench" --filter echo --repeats 12 --baseline "$tmp/bad.json" --json
+    jq -e '(.ok | not) and (.gate_errors | length) > 0' "$tmp/report"
+done
+# Deliberately tiny positive reference durations give a deterministic slowdown.
+jq '.cases[0].ns |= map(1)' "$tmp/base.json" >"$tmp/fast.json"
+expect 1 "$bench" --filter echo --repeats 12 --baseline "$tmp/fast.json" --max-regression-pct 5 --json
+jq -e '(.ok | not) and .results[0].regression.lower_pct > 5 and .results[0].failed_samples == 0' "$tmp/report"
+cp "$tmp/report" "$tmp/gate.json"
+expect 0 "$bench" render "$tmp/gate.json" --junit
+grep -q '<failure' "$tmp/report"
+expect 1 "$bench" compare --filter echo --base "$tmp/echo-base" --head "$tmp/echo-head" --repeats 2 --max-regression-pct 10 --json
+jq -e '.results[0].regression.verdict == "insufficient evidence"' "$tmp/report"
 expect 1 "$bench" --filter echo --base /usr/bin/false --warmup 0 --repeats 1 --json
 jq -e '
     (.ok | not) and (.results | length) == 1 and
@@ -174,6 +213,9 @@ jq -e '
 # Paired native workers use the suite executable on each side. A stale worker
 # from the probe suite shares sum/32 but has a different typed fingerprint.
 ln -s "$bench" "$tmp/bench-head"
+expect 0 run_default --filter math/sum/32 --base "$bench" --save-baseline "$tmp/native.json" --json
+expect 0 run_default --filter math/sum/32 --base "$tmp/bench-head" --baseline "$tmp/native.json" --json
+jq -e '.ok and .head == null and .schedule == "single" and .results[0].regression.lower_pct != null' "$tmp/report"
 expect 0 run_default compare --filter math/simple --base "$bench" --head "$tmp/bench-head" \
     --warmup 2 --repeats 2 --json
 jq -e '.ok and (.results[0] |
@@ -350,6 +392,22 @@ if [ "$(uname -s)" = Darwin ]; then
         .sample.listener.rss_after_bytes > 0)' "$tmp/report"
 fi
 # A known process listening on a different port must never get the attribution.
+expect 0 probe_run --filter persistent/scenario --warmup 0 --repeats 1 --json
+jq -e '.ok and (.results[0].observations[0] |
+    .sample.reused_requests == 5 and .sample.latency_histogram.count == 6 and
+    .sample.ttfb_histogram.count == 6 and .ttfb_p95_ns > 0 and .ttfb_p95_ns <= .p95_ns)' "$tmp/report"
+printf '[{"id":"persistent/scenario","max_p95_ns":1,"min_correct_per_second":0}]' >"$tmp/budget.json"
+expect 1 probe_run --filter persistent/scenario --budgets "$tmp/budget.json" --repeats 1 --json
+jq -e '(.ok | not) and .results[0].failed_samples == 0 and (.gate_errors[0] | contains("p95"))' "$tmp/report"
+expect 2 probe_run --filter persistent/large --budgets "$tmp/budget.json" 2>"$tmp/err"
+expect 0 probe_run --filter persistent/scenario --base 127.0.0.1:18081 --save-baseline "$tmp/http.json" --json
+expect 1 probe_run --filter persistent/scenario --base 127.0.0.1:18082 --baseline "$tmp/http.json" --json
+jq -e '(.ok | not) and (.gate_errors[0] | contains("baseline mismatch"))' "$tmp/report"
+printf '[{"id":"persistent/scenario","max_p95_ns":0,"min_correct_per_second":10000000000}]' >"$tmp/budget.json"
+expect 1 probe_run --filter persistent/scenario --budgets "$tmp/budget.json" --repeats 1 --junit
+grep -q '<failure' "$tmp/report"
+expect 0 probe_run --filter persistent/scenario --repeats 1 --markdown
+grep -q 'TTFB p95' "$tmp/report"
 expect 0 probe_run --filter persistent/fresh --base-pid "$other" --warmup 0 --repeats 1 --json
 jq -e '.ok and .results[0].observations[0].sample.listener == null' "$tmp/report"
 expect 2 "$bench" check --filter io/http --base-pid "$server" 2>"$tmp/err"
