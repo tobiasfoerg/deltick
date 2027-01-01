@@ -54,6 +54,8 @@ Blood 0.0.30 stores setup, validation and teardown as noncapturing function poin
 
 ## Migrating from blood-bench
 
-Change the dependency and namespace from `bench` to `deltick`, rebuild and update executable paths. Keep `.bench()` calls, case IDs and CLI flags unchanged. New JSON uses `deltick/0.1.0`, baselines use `deltick.baseline.v1`, and the default HTTP User-Agent is `deltick/0.1`. JUnit names use `deltick` as the prefix. `render` accepts compatible `blood-bench/0.1.0` reports and preserves their recorded producer. `--baseline` accepts `blood-bench.baseline.v1` with the original producer and all the usual compatibility checks. No file migration is required. Collect a new reference if the server responds differently to the new User-Agent.
+Change the dependency and namespace from `bench` to `deltick`, rebuild and update executable paths. Keep `.bench()` calls, case IDs and CLI flags unchanged. New JSON uses `deltick/<version>`, baselines use `deltick.baseline.v1`, and the default HTTP User-Agent is `deltick/0.1`. JUnit names use `deltick` as the prefix. `render` accepts compatible `blood-bench/0.1.0` reports and preserves their recorded producer. `--baseline` accepts `blood-bench.baseline.v1` with the original producer and all the usual compatibility checks. No file migration is required. Collect a new reference if the server responds differently to the new User-Agent.
+
+For Deltick reports, `render` checks the exact producer version. Keep the matching executable for old reports and collect new baselines after upgrading.
 
 [Back to Deltick](../README.md)

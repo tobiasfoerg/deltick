@@ -20,7 +20,9 @@ pub fn main() -> u8 {
 
 ## Quickstart
 
-On macOS arm64, [Deltick v0.1.0](https://github.com/tobiasfoerg/deltick/releases/tag/v0.1.0) includes a prebuilt example CLI, the MIT license and a separate SHA-256 checksum file. You can run the native examples without Blood. The HTTP fixture requires a source build.
+On macOS arm64, the [latest release](https://github.com/tobiasfoerg/deltick/releases/latest) includes a prebuilt example CLI, the MIT license and a separate SHA-256 checksum file. You can run the native examples without Blood. Build from source for Linux or the HTTP fixture.
+
+On Linux, use v0.1.1 or later. [v0.1.0](https://github.com/tobiasfoerg/deltick/releases/tag/v0.1.0) referenced a macOS-only listener API during compilation.
 
 To build the [example suite](examples/suite/main.blood), install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and its native build prerequisites:
 
