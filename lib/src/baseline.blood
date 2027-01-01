@@ -1,0 +1,155 @@
+namespace bench
+
+// Keep saved data small and independent of the runtime report schema. In
+// particular, do not persist response bytes, raw command output or HTTP headers.
+@derive(std.Json)
+priv struct SavedCase {
+    id: str
+    kind: str
+    operations: u64
+    ns: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct Baseline {
+    schema: str
+    context: str
+    revision: str
+    started_unix_ns: i64
+    cases: Vec<SavedCase>
+}
+
+@derive(std.Json)
+pub struct Regression {
+    pub method: str
+    pub change_pct: f64
+    pub lower_pct: Option<f64>
+    pub limit_pct: Option<u64>
+    pub verdict: str
+}
+
+priv fn evidence(item: ResultSet, side: str) -> Vec<u64> {
+    let ns: Vec<u64> = []
+    for row in item.observations {
+        if row.included && row.side == side { ns.push(row.sample.ns) }
+    }
+    ns
+}
+
+// Executable paths may change between builds. An override on an external HTTP
+// case selects a particular server and must match across saved measurements.
+priv fn baseline_context(r: Report) -> str {
+    let authority = if !r.results.is_empty() && r.results[0].scope.starts_with("external") {
+        r.base.clone()
+    } else { "" }
+    let fields: Vec<str> = [r.tool.clone(), r.compiler.clone(), r.suite_fingerprint.clone(),
+        r.os.clone(), r.arch.clone(), "${r.cpus}", r.conditions.clone(), r.build.clone(),
+        "${r.warmup}", "${r.repeats}", "${r.timeout_ms}", authority, r.machine.clone(),
+        "${r.hardware_requested}", "${r.pin_cpu}"]
+    std.json.encode(fields)
+}
+
+priv fn snapshot(r: Report) -> Baseline {
+    let cases: Vec<SavedCase> = []
+    for item in r.results {
+        cases.push(SavedCase { id: item.id.clone(), kind: item.kind.clone(),
+            operations: item.operations_per_sample, ns: evidence(item, "base") })
+    }
+    Baseline { schema: "blood-bench.baseline.v1", context: baseline_context(r),
+        revision: r.base_rev.clone(), started_unix_ns: r.started_unix_ns, cases }
+}
+
+priv fn compatible(saved: Baseline, r: Report) -> str {
+    if saved.schema != "blood-bench.baseline.v1" { return "unsupported baseline schema" }
+    if saved.context != baseline_context(r) { return "baseline mismatch: suite, host, target or measurement settings changed" }
+    if saved.cases.len() != r.results.len() || saved.cases.is_empty() { return "baseline case count mismatch" }
+    for i in 0..r.results.len() {
+        let a = saved.cases[i]
+        let b = r.results[i]
+        if a.id != b.id || a.kind != b.kind || a.operations != b.operations_per_sample {
+            return "baseline case or batch mismatch: ${b.id}"
+        }
+        if a.ns.len() != r.repeats { return "missing baseline measurements: ${b.id}" }
+        for n in a.ns {
+            if n == 0 || n > 86400000000000 { return "invalid baseline duration: ${b.id}" }
+        }
+    }
+    ""
+}
+
+// One-sided distribution-free median bound via the binomial sign test.
+// P(Bin(n, 1/2) <= k) <= alpha makes sorted[k] a lower bound. Reflected
+// ranks give upper bounds. n <= 1000 keeps 2^-n representable as f64.
+priv fn bound_rank(n: u64, tails: u64) -> Option<u64> {
+    if n == 0 || n > 1000 || tails == 0 { return .None }
+    let probability: f64 = 1.0
+    for _ in 0..n { probability *= 0.5 }
+    let total: f64 = 0.0
+    let rank: Option<u64> = .None
+    for k in 0..n {
+        total += probability
+        if total * tails.to_f64() > 0.05 { break }
+        rank = .Some(k)
+        probability *= (n - k).to_f64() / (k + 1).to_f64()
+    }
+    rank
+}
+
+priv fn regression(base: Vec<u64>, current: Vec<u64>, paired: bool, cases: u64, limit: Option<u64>) -> Regression {
+    let a: Vec<f64> = []
+    let b: Vec<f64> = []
+    for i in 0..current.len() {
+        if paired { a.push(current[i].to_f64() / base[i].to_f64()) }
+        else {
+            a.push(current[i].to_f64())
+            b.push(base[i].to_f64())
+        }
+    }
+    std.perf.stats.sort_f64(mut a)
+    std.perf.stats.sort_f64(mut b)
+    let mid = std.perf.stats.median_sorted(a)
+    if !paired { mid /= std.perf.stats.median_sorted(b) }
+    let result = Regression {
+        method: if paired { "paired median of time ratios" } else { "independent ratio of median times" },
+        change_pct: (mid - 1.0) * 100.0, lower_pct: .None, limit_pct: limit, verdict: "insufficient evidence"
+    }
+    let tails = if paired { cases } else { cases * 2 }
+    let .Some(k) = bound_rank(a.len(), tails) else { return result }
+    let low = if paired { a[k] } else { a[k] / b[b.len() - 1 - k] }
+    result.lower_pct = .Some((low - 1.0) * 100.0)
+    result.verdict = "reported"
+    if limit is .Some(pct) {
+        result.verdict = if low > 1.0 + pct.to_f64() / 100.0 { "regression" } else { "no regression established" }
+    }
+    result
+}
+
+priv fn gate_error(mut report: Report, msg: str) {
+    report.ok = false
+    report.gate_errors.push(msg.clone())
+}
+
+priv fn evaluate(mut r: Report, saved: Option<Baseline>, limit: Option<u64>) {
+    if !r.ok { return }
+    if saved is .Some(previous) {
+        let error = compatible(previous, r)
+        if !error.is_empty() { gate_error(mut r, error); return }
+        r.baseline_rev = .Some(previous.revision.clone())
+        r.baseline_unix_ns = .Some(previous.started_unix_ns)
+    } else if limit.is_none() { return }
+    for i in 0..r.results.len() {
+        let current = evidence(r.results[i], if saved.is_some() { "base" } else { "head" })
+        let original = if saved is .Some(previous) { previous.cases[i].ns.clone() }
+            else { evidence(r.results[i], "base") }
+        let id = r.results[i].id.clone()
+        if original.len() != r.repeats || current.len() != r.repeats || current.is_empty() {
+            gate_error(mut r, "$id: incomplete evidence")
+            continue
+        }
+        let g = regression(original, current, saved.is_none(), r.results.len(), limit)
+        if limit.is_some() && (g.lower_pct.is_none() || g.verdict == "regression") {
+            gate_error(mut r, "$id: ${g.verdict} (limit ${limit ?? 0}%, increase repeats for sparse measurements)")
+        }
+        r.results[i].regression = .Some(g)
+    }
+}

@@ -41,6 +41,7 @@ priv fn observe(side: str, round: u64, warmup: bool, web: bool, move s: Sample) 
 
 @derive(std.Json)
 pub struct ResultSet {
+    pub regression: Option<Regression> = .None
     pub id: str
     pub kind: str
     pub scope: str
@@ -102,6 +103,13 @@ priv fn summarize(c: Case, paired: bool, move rows: Vec<Observation>) -> ResultS
 
 @derive(std.Json)
 pub struct Report {
+    pub machine: str = ""
+    pub hardware_requested: bool = false
+    pub pin_cpu: Option<u64> = .None
+    pub baseline_rev: Option<str> = .None
+    pub baseline_unix_ns: Option<i64> = .None
+    pub warnings: Vec<str> = []
+    pub gate_errors: Vec<str> = []
     pub tool: str = "blood-bench/0.1.0"
     pub compiler: str = "Blood 0.0.30"
     pub allocations: str = "native timed thread totals; null when unavailable"
@@ -178,8 +186,14 @@ priv fn comparison_line(v: std.perf.stats.PerfVerdict) -> str {
 pub fn summary(report: Report) -> str {
     if !report.error.is_empty() { return "run failed: ${report.error}\n" }
     let text = "${report.tool} ${report.os}/${report.arch} warmup=${report.warmup} repeats=${report.repeats}\n"
+    for w in report.warnings { text.push("  warning: $w\n") }
+    for e in report.gate_errors { text.push("  FAIL $e\n") }
     for item in report.results {
         text.push("${item.id} (${item.kind}) failed=${item.failed_samples} excluded=${item.excluded_rounds}\n")
+        if item.regression is .Some(g) {
+            let bound = if g.lower_pct is .Some(x) { "${std.text.fmt_f64_fixed(x, 2)}%" } else { "unavailable" }
+            text.push("  ${g.method}: ${std.text.fmt_f64_fixed(g.change_pct, 2)}% change, lower bound $bound (${g.verdict})\n")
+        }
         if item.kind == "native" { text.push("  batch: ${item.operations_per_sample} operations\n") }
         text.push(spread("base", item.base_ns, item.operations_per_sample))
         text.push(resources(item, "base", false))

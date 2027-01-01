@@ -1,0 +1,34 @@
+namespace bench
+
+test "one-sided ranks spend the error budget across cases and tails" {
+    assert(bound_rank(4, 1).is_none())
+    assert(bound_rank(5, 1) == .Some(0))
+    assert(bound_rank(5, 2).is_none())
+    assert(bound_rank(6, 2) == .Some(0))
+    assert(bound_rank(10, 1) == .Some(1))
+    assert(bound_rank(1000, 1).is_some())
+    assert(bound_rank(9, 48).is_none())
+    assert(bound_rank(10, 48).is_some())
+}
+
+test "regression limits require a strict lower bound in the slowdown direction" {
+    let ref_ns: Vec<u64> = Vec.filled(12, 100u64)
+    for paired in [true, false] {
+        let current: Vec<u64> = Vec.filled(12, 110u64)
+        assert(regression(ref_ns, current, paired, 1, .Some(10)).verdict == "no regression established")
+        current = Vec.filled(12, 111u64)
+        assert(regression(ref_ns, current, paired, 1, .Some(10)).verdict == "regression")
+        assert(regression(current, ref_ns, paired, 1, .Some(0)).verdict == "no regression established")
+        current[0] = 50
+        current[1] = 55
+        current[2] = 60
+        assert(regression(ref_ns, current, paired, 1, .Some(10)).verdict == "no regression established")
+    }
+}
+
+test "independent samples never infer pairing from file order" {
+    let base: Vec<u64> = [10, 10, 10, 100, 100, 100]
+    let current: Vec<u64> = [11, 11, 11, 110, 110, 110]
+    assert(regression(base, current, true, 1, .Some(5)).verdict == "regression")
+    assert(regression(base, current, false, 1, .Some(5)).verdict == "no regression established")
+}
