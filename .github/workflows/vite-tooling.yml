@@ -1,0 +1,39 @@
+name: Vite+ tooling checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+concurrency:
+  group: vite-tooling-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tooling:
+    name: Vite+ fmt, lint and Vitest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install pnpm and developer dependencies
+        run: |
+          npm install --global pnpm@10.34.7
+          test "$(pnpm --version)" = 10.34.7
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Check formatting and lint
+        run: |
+          pnpm exec vp fmt --check
+          pnpm exec vp lint
+      - name: Run Vitest
+        run: pnpm exec vp test run

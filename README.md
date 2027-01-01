@@ -229,6 +229,20 @@ Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, 
 - The runner monitors INT, TERM and HUP between samples. Cancellation waits for the current sample to finish or time out, then stops scheduling. Owned process groups are forcibly cleaned up. A process that creates a new session or leaves the group can escape. An uncatchable kill or a harness crash can interrupt cleanup. Use foreground servers and isolated test data.
 - Target: 64-bit macOS and Linux. Verified on Apple Silicon macOS; Linux remains unverified. The library uses Blood's standard POSIX services, a `getrusage` binding for the 64-bit Darwin/Linux ABI and Darwin `libproc` for optional listener snapshots. No Windows support.
 
+## Contributing
+
+Read [Contributing](CONTRIBUTING.md) before changing the repository. Fresh
+clones can install the optional Vite+ `pre-commit` and `commit-msg` hooks with
+`pnpm install --frozen-lockfile`. Pre-commit runs `vp staged` on staged JS/TS
+and JSON files, preserving partial staging and unrelated edits; commit-msg
+runs commitlint with the same shared rules as CI. `vite.config.ts` sets
+`fmt.singleQuote` to `false`; run `vp fmt --check`, `vp lint` and `vp test run`
+(full checks also run in CI). Use Conventional Commits for commits, PR titles
+and final squash titles, for example `fix(runner): retain timeout` and
+`chore(release): v0.2.0`. Normal Blood builds and Deltick users do not need
+Node, pnpm or JavaScript dependencies. Existing Git hooks are preserved when
+the Vite+ dispatcher is installed.
+
 ## Verification
 
 After the quickstart builds:
