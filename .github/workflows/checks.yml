@@ -96,8 +96,49 @@ jobs:
             deltick-macos-arm64.tar.gz
             SHA256SUMS.txt
 
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_TOOLCHAIN_AUTO: '0'
+      BLOOD_DAEMON: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify Blood 0.0.30 for Linux x86_64
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = 'Linux x86_64'
+          grep -Fxq '    toolchain: "0.0.30"' workspace.blood
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o blood.tar.gz
+          echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  blood.tar.gz' | sha256sum -c -
+          mkdir blood
+          tar xzf blood.tar.gz -C blood
+          test -s blood/std-store/sysroot.k2
+          test "$(blood/blood --version | awk '{print $2}')" = 0.0.30
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Check, lint and run native tests
+        run: |
+          blood check --offline
+          blood lint --offline
+          blood test --offline --engine native --dev
+          blood test --offline --engine native --release
+      - name: Build and exercise native, command and HTTP workloads
+        run: |
+          mkdir -p out
+          blood build cli.main --offline --release -o out/deltick
+          blood build probe.main --offline --release -o out/probe
+          blood build web_server.main --offline --release -o out/web_server
+          DELTICK=./out/deltick sh tests/e2e.sh
+          git diff --exit-code HEAD
+
   publish:
-    needs: deltick
+    needs: [deltick, linux]
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main' && inputs.release_sha == github.sha

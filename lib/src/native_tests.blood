@@ -243,8 +243,9 @@ test "checked result across multiple batch sizes" {
     }
 }
 
-test "pure results are retained and work is not hoisted or discarded" {
-    let batch: u64 = 32u64
+priv fn pure_timings() -> (u64, u64) {
+    // At 32 operations an optimized Linux run can take only 1.5 microseconds.
+    let batch: u64 = 512u64
     let noop = measure(
         0u64, batch,
         { c => c },
@@ -263,7 +264,20 @@ test "pure results are retained and work is not hoisted or discarded" {
     assert busy.error == ""
     assert noop.errors == 0u64
     assert busy.errors == 0u64
-    assert busy.ns > noop.ns * 2u64 + 1000u64
+    (noop.ns, busy.ns)
+}
+
+test "pure results are retained and work is not hoisted or discarded" {
+    // Compare the fastest of three batches on each side so a scheduling
+    // pause in the control cannot dominate the work-retention check.
+    let noop = std.u64.MAX
+    let busy = std.u64.MAX
+    for _ in 0..3 {
+        let (control, work) = pure_timings()
+        if control < noop { noop = control }
+        if work < busy { busy = work }
+    }
+    assert busy > noop * 2u64 + 1000u64
 }
 
 priv fn named_setup(c: u64) -> u64 { c + 1u64 }

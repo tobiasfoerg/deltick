@@ -23,7 +23,7 @@ cleanup() {
     done
     rm -rf "$tmp"
 }
-trap cleanup EXIT
+trap cleanup 0
 trap 'exit 130' INT TERM
 
 expect() {
@@ -155,6 +155,24 @@ if [ "$(uname -s)" = Darwin ]; then
       .results[0].observations[0].hardware == null and any(.warnings[]; contains("hardware counters unavailable"))' "$tmp/report"
     expect 1 "$bench" --filter echo --pin 0 --json
     jq -e '(.ok | not) and (.results | length) == 0 and (.error | contains("Linux"))' "$tmp/report"
+elif [ "$(uname -s)" = Linux ]; then
+    # Hardware counters either work or degrade to a null sample plus warning.
+    jq -e '
+      .ok and
+      (.environment.affinity | type == "string" and length > 0 and . != "unavailable") and
+      (if .results[0].observations[0].hardware == null then
+          any(.warnings[]; contains("hardware counters unavailable"))
+       else
+          (.results[0].observations[0].hardware | type == "object")
+       end)
+    ' "$tmp/report"
+    cpu=$(jq -r '.environment.affinity' "$tmp/report")
+    cpu=${cpu%%,*}
+    cpu=${cpu%%-*}
+    expect 0 "$bench" --filter echo --pin "$cpu" --repeats 1 --json
+    jq -e --argjson cpu "$cpu" '
+      .ok and .pin_cpu == $cpu and .environment.affinity == ($cpu | tostring)
+    ' "$tmp/report"
 fi
 expect 0 "$bench" compare --filter echo --base "$tmp/echo-base" --head "$tmp/echo-head" \
     --warmup 0 --repeats 6 --base-rev a --head-rev b --build release --json
@@ -402,6 +420,9 @@ if [ "$(uname -s)" = Darwin ]; then
         .sample.listener.pid == (if .side == "base" then $base else $head end) and
         .sample.listener.cpu_us >= 0 and .sample.listener.rss_before_bytes > 0 and
         .sample.listener.rss_after_bytes > 0)' "$tmp/report"
+elif [ "$(uname -s)" = Linux ]; then
+    jq -e 'all(.results[].observations[];
+      .sample.listener == null and .sample.cpu_us == -1 and .sample.peak_bytes == -1)' "$tmp/report"
 fi
 # A known process listening on a different port must never get the attribution.
 expect 0 probe_run --filter persistent/scenario --warmup 0 --repeats 1 --json

@@ -41,7 +41,9 @@ priv fn listener_generation(info: [u8], port: u16) -> Option<u64> {
 }
 
 priv fn listener_mark(id: u64, addr: std.sys.SocketAddr) -> Option<ListenerMark> needs { UsageSys, std.sys.Process } {
-    if id <= 1 || id > 2147483647 || !std.os.macos() || id == std.sys.Process.pid().to_u64() { return .None }
+    // Keep this target guard separate so Blood excludes Darwin FFI before lowering.
+    if !(std.os.target() is .MacOs) { return .None }
+    if id <= 1 || id > 2147483647 || id == std.sys.Process.pid().to_u64() { return .None }
     let .V4 { port, .. } = addr else { return .None }
     if addr != std.sys.SocketAddr.localhost(port) { return .None }
     let pid = id.to_i32()
