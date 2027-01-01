@@ -46,6 +46,7 @@ pub struct ResultSet {
     pub scope: str
     pub fixture: str
     pub operations_per_sample: u64
+    pub target_batch_ns: u64 = 0
     pub concurrency: u64
     pub failed_samples: u64 = 0
     pub excluded_rounds: u64 = 0
@@ -62,7 +63,7 @@ priv fn summarize(c: Case, paired: bool, move rows: Vec<Observation>) -> ResultS
     let ops = if c.kind == "http" { c.requests } else if c.kind == "native" { c.batch } else { 1 }
     let result = ResultSet {
         id: c.id.clone(), kind: c.kind.clone(), fixture: c.fixture.clone(), scope,
-        operations_per_sample: ops, concurrency: c.concurrency
+        operations_per_sample: ops, target_batch_ns: c.target_batch_ns, concurrency: c.concurrency
     }
     let base: Vec<u64> = []
     let head: Vec<u64> = []
@@ -132,6 +133,7 @@ priv fn resources(item: ResultSet, side: str, client: bool) -> str {
     let cpu: Vec<u64> = []
     let allocs: Vec<u64> = []
     let bytes: Vec<u64> = []
+    let copies: Vec<u64> = []
     let peak: i64 = -1
     for row in item.observations {
         if row.side != side || !row.included { continue }
@@ -141,6 +143,7 @@ priv fn resources(item: ResultSet, side: str, client: bool) -> str {
         if rss > peak { peak = rss }
         if row.sample.heap_allocs is .Some(a) { allocs.push(a) }
         if row.sample.heap_bytes is .Some(b) { bytes.push(b) }
+        if row.sample.buffer_copies is .Some(count) { copies.push(count) }
     }
     let label = if client { "client" } else { item.scope.clone() }
     let time = if std.perf.stats.summarize_spread_ns(cpu) is .Some(s) { "${s.median} us" } else { "unavailable" }
@@ -151,6 +154,10 @@ priv fn resources(item: ResultSet, side: str, client: bool) -> str {
             let n = item.operations_per_sample.to_f64()
             line.push("  $side timed heap: ${std.text.fmt_f64_fixed(a.median / n, 3)} allocations/op, ${std.text.fmt_f64_fixed(b.median / n, 2)} bytes/op\n")
         }
+    }
+    if std.perf.stats.summarize_spread_ns(copies) is .Some(c) {
+        let per_op = c.median / item.operations_per_sample.to_f64()
+        line.push("  $side timed buffer copies/op: ${std.text.fmt_f64_fixed(per_op, 3)}\n")
     }
     line
 }
@@ -170,6 +177,7 @@ pub fn summary(report: Report) -> str {
     let text = "${report.tool} ${report.os}/${report.arch} warmup=${report.warmup} repeats=${report.repeats}\n"
     for item in report.results {
         text.push("${item.id} (${item.kind}) failed=${item.failed_samples} excluded=${item.excluded_rounds}\n")
+        if item.kind == "native" { text.push("  batch: ${item.operations_per_sample} operations\n") }
         text.push(spread("base", item.base_ns, item.operations_per_sample))
         text.push(resources(item, "base", false))
         if item.kind == "http" { text.push(resources(item, "base", true)) }

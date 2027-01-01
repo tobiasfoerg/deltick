@@ -48,15 +48,25 @@ expect 0 "$bench" check --json
 jq -e '. == ["io/echo", "io/http/ok", "math/simple", "math/sum/32", "math/reverse/32", "math/sum/1024", "math/reverse/1024", "math/vectors/copy/32"]' "$tmp/report"
 
 touch "$tmp/legacy.json"
-for verb in check run; do
+for verb in check ''; do
     got=0
-    "$bench" "$verb" "$tmp/legacy.json" >"$tmp/bad.out" 2>"$tmp/bad.err" || got=$?
+    "$bench" ${verb:+"$verb"} "$tmp/legacy.json" >"$tmp/bad.out" 2>"$tmp/bad.err" || got=$?
     if [ "$got" != 2 ] || [ -s "$tmp/bad.out" ] || [ ! -s "$tmp/bad.err" ]; then
         echo "expected $verb to reject a positional .json argument" >&2
         cat "$tmp/bad.out" "$tmp/bad.err" >&2
         exit 1
     fi
 done
+
+expect 0 "$bench" --help
+grep -q '^Usage: blood-bench' "$tmp/report"
+for verb in run bench profile unknown; do
+    expect 2 "$bench" "$verb" 2>"$tmp/err"
+    test ! -s "$tmp/report"
+    grep -q 'unknown command' "$tmp/err"
+done
+expect 2 "$bench" compare --filter echo --base /bin/echo 2>"$tmp/err"
+grep -q 'requires --base and --head' "$tmp/err"
 
 got=0
 "$bench" check --filter echo --base /bin/echo --head /bin/echo >"$tmp/dup.out" 2>"$tmp/dup.err" || got=$?
@@ -83,9 +93,11 @@ fi
 mkdir -p "$tmp/out"
 ln -s "$web" "$tmp/out/web_server"
 run_default() {
-    (cd "$tmp" && exec "$bench" run --json)
+    (cd "$tmp" && PATH=/nonexistent BLOOD=/nonexistent exec "$bench" "$@")
 }
 expect 0 run_default
+grep -q 'math/simple (native)' "$tmp/report"
+expect 0 run_default --json
 jq -e '
     .ok and .warmup == 1 and .repeats == 6 and .timeout_ms == 5000 and
     (.suite_fingerprint | type == "string" and length > 0) and
@@ -100,11 +112,14 @@ jq -e '
         (.operations_per_sample > 1 and .base_ns.count == 6) and
         (.operations_per_sample as $ops |
             all(.observations[];
-                .sample.operations == $ops and .sample.error == "" and
-                .sample.heap_allocs != null and .sample.heap_bytes != null and
+                .sample.operations == (if .warmup then 128 else $ops end) and .sample.error == "" and
+                .sample.heap_allocs != null and .sample.heap_bytes != null and .sample.buffer_copies != null and
                 .sample.peak_bytes > 0))) and
+    all(.results[] | select(.kind != "native"); all(.observations[]; .sample.buffer_copies == null)) and
     ([.results[] | select(.id == "math/vectors/copy/32")][0] |
+        .target_batch_ns == 0 and .operations_per_sample == 128 and
         all(.observations[];
+            .sample.buffer_copies >= .sample.operations and
             .sample.heap_allocs >= .sample.operations and
             .sample.heap_bytes >= (.sample.operations * 32 * 8))) and
     ([.results[] | select(.id == "io/http/ok")][0] |
@@ -117,7 +132,7 @@ jq -e '
             .correct_per_second > 0 and .p50_ns <= .p95_ns and .p95_ns <= .p99_ns))
 ' "$tmp/report"
 
-expect 0 "$bench" run --filter /32 --warmup 0 --repeats 1 --timeout-ms 2000 --json
+expect 0 "$bench" --filter /32 --warmup 0 --repeats 1 --timeout-ms 2000 --json
 jq -e '
     .ok and .warmup == 0 and .repeats == 1 and .timeout_ms == 2000 and
     ((.results | map(.id) | sort) == ["math/reverse/32", "math/sum/32", "math/vectors/copy/32"]) and
@@ -130,7 +145,7 @@ jq -e '
 # failed pairs.
 ln -s /bin/echo "$tmp/echo-base"
 ln -s /bin/echo "$tmp/echo-head"
-expect 0 "$bench" run --filter echo --base "$tmp/echo-base" --head "$tmp/echo-head" \
+expect 0 "$bench" compare --filter echo --base "$tmp/echo-base" --head "$tmp/echo-head" \
     --warmup 0 --repeats 6 --base-rev a --head-rev b --build release --json
 jq -e --arg base "$tmp/echo-base" --arg head "$tmp/echo-head" '
     .ok and .build == "release" and .base_rev == "a" and .head_rev == "b" and
@@ -141,13 +156,13 @@ jq -e --arg base "$tmp/echo-base" --arg head "$tmp/echo-head" '
     ([.results[0].observations[] | select(.included) | .side][0:4] == ["base", "head", "head", "base"])
 ' "$tmp/report"
 
-expect 1 "$bench" run --filter echo --base /usr/bin/false --warmup 0 --repeats 1 --json
+expect 1 "$bench" --filter echo --base /usr/bin/false --warmup 0 --repeats 1 --json
 jq -e '
     (.ok | not) and (.results | length) == 1 and
     .results[0].id == "io/echo" and .results[0].failed_samples == 1
 ' "$tmp/report"
 
-expect 1 "$bench" run --filter echo --base "$tmp/echo-base" --head /usr/bin/false \
+expect 1 "$bench" --filter echo --base "$tmp/echo-base" --head /usr/bin/false \
     --warmup 0 --repeats 6 --json
 jq -e '
     (.ok | not) and (.results | length) == 1 and
@@ -159,7 +174,17 @@ jq -e '
 # Paired native workers use the suite executable on each side. A stale worker
 # from the probe suite shares sum/32 but has a different typed fingerprint.
 ln -s "$bench" "$tmp/bench-head"
-expect 0 "$bench" run --filter sum --base "$bench" --head "$tmp/bench-head" \
+expect 0 run_default compare --filter math/simple --base "$bench" --head "$tmp/bench-head" \
+    --warmup 2 --repeats 2 --json
+jq -e '.ok and (.results[0] |
+    .target_batch_ns == 100000 and (.operations_per_sample as $n |
+        $n >= 128 and $n <= 65536 and
+        (.observations | length) == 8 and
+        all(.observations[:2][]; .warmup and .sample.operations == 128) and
+        all(.observations[2:][]; .sample.operations == $n)))' "$tmp/report"
+expect 0 run_default --filter math/simple --warmup 0 --repeats 1 --json
+jq -e '.ok and .results[0].operations_per_sample == 128' "$tmp/report"
+expect 0 "$bench" compare --filter sum --base "$bench" --head "$tmp/bench-head" \
     --warmup 0 --repeats 2 --json
 jq -e --arg base "$bench" --arg head "$tmp/bench-head" '
     .ok and .base == $base and .head == $head and (.results | length) == 2 and
@@ -168,7 +193,7 @@ jq -e --arg base "$bench" --arg head "$tmp/bench-head" '
         all(.observations[]; .included and .sample.error == ""))
 ' "$tmp/report"
 
-expect 1 "$bench" run --filter sum/32 --base "$probe" --warmup 0 --repeats 1 --json
+expect 1 "$bench" --filter sum/32 --base "$probe" --warmup 0 --repeats 1 --json
 jq -e '
     (.ok | not) and (.results | length) == 1 and .results[0].id == "math/sum/32" and
     (.results[0].observations[0].sample.error | contains("fixture"))
@@ -176,7 +201,7 @@ jq -e '
 
 # Managed HTTP pairs replace the server executable argv[0].
 ln -s "$web" "$tmp/web-head"
-expect 0 "$bench" run --filter http/ok --base "$web" --head "$tmp/web-head" \
+expect 0 "$bench" compare --filter http/ok --base "$web" --head "$tmp/web-head" \
     --warmup 0 --repeats 2 --json
 jq -e --arg base "$web" --arg head "$tmp/web-head" '
     .ok and .base == $base and .head == $head and (.results | length) == 1 and
@@ -187,7 +212,7 @@ jq -e --arg base "$web" --arg head "$tmp/web-head" '
 
 # Failure probes run from a temporary working directory so pid files stay out
 # of the repository. Managed failure servers use absolute --base paths.
-expect 1 probe_run run --filter fail/ --warmup 0 --repeats 1 --timeout-ms 400 --json
+expect 1 probe_run --filter fail/ --warmup 0 --repeats 1 --timeout-ms 400 --json
 jq -e '
     (.ok | not) and
     (.results | map(.id)) == ["fail/status", "fail/output", "fail/hang"] and
@@ -204,7 +229,7 @@ if kill -0 "$hang_leader" 2>/dev/null || kill -0 "$hang_child" 2>/dev/null; then
     exit 1
 fi
 
-(cd "$tmp" && exec "$probe" run --filter cancel --warmup 0 --repeats 8 \
+(cd "$tmp" && exec "$probe" --filter cancel --warmup 0 --repeats 8 \
     --timeout-ms 500 --json) >"$tmp/cancel.json" 2>"$tmp/cancel.err" &
 runner=$!
 n=0
@@ -238,7 +263,7 @@ if kill -0 "$active" 2>/dev/null; then
     exit 1
 fi
 
-expect 1 probe_run run --filter http/wrong --base "$web" --warmup 0 --repeats 2 --json
+expect 1 probe_run --filter http/wrong --base "$web" --warmup 0 --repeats 2 --json
 jq -e '
     (.ok | not) and (.results | length) == 1 and .results[0].id == "http/wrong" and
     .results[0].failed_samples == 2 and
@@ -246,7 +271,7 @@ jq -e '
         .sample.errors == 100 and .correct_per_second == 0 and (.sample.error | length) > 0)
 ' "$tmp/report"
 
-expect 1 probe_run run --filter http/slow --base "$web" --warmup 0 --repeats 1 \
+expect 1 probe_run --filter http/slow --base "$web" --warmup 0 --repeats 1 \
     --timeout-ms 250 --json
 jq -e '
     (.ok | not) and
@@ -257,7 +282,7 @@ jq -e '
 # replace their authority when --base names another host:port.
 "$web" 18081 >"$tmp/web-ok.log" 2>&1 &
 server=$!
-expect 0 probe_run run --filter http/external --warmup 0 --repeats 2 --json
+expect 0 probe_run --filter http/external --warmup 0 --repeats 2 --json
 jq -e '
     .ok and (.results | length) == 1 and .results[0].id == "http/external" and
     (.results[0].scope | contains("external")) and
@@ -278,7 +303,7 @@ server=
 server=$!
 "$web" 18082 ok 200 >"$tmp/web-other.log" 2>&1 &
 other=$!
-expect 0 probe_run run --filter http/external --base 127.0.0.1:18082 \
+expect 0 probe_run --filter http/external --base 127.0.0.1:18082 \
     --warmup 0 --repeats 1 --json
 jq -e --arg base "127.0.0.1:18082" '
     .ok and .base == $base and .results[0].id == "http/external" and
@@ -292,7 +317,7 @@ kill "$other" 2>/dev/null || :
 wait "$other" 2>/dev/null || :
 other=
 
-expect 1 probe_run run --filter http/occupied --base "$web" --warmup 0 --repeats 1 --json
+expect 1 probe_run --filter http/occupied --base "$web" --warmup 0 --repeats 1 --json
 jq -e '
     (.ok | not) and .results[0].failed_samples == 1 and
     (.results[0].observations[0].sample.error | contains("occupied"))

@@ -99,6 +99,7 @@ priv fn measure<C, F: std.Storable, R: std.Hash>(
     s.ns = delta.elapsed_ns
     s.heap_allocs = .Some(delta.allocs)
     s.heap_bytes = .Some(delta.heap_bytes)
+    s.buffer_copies = .Some(delta.buffer_copies)
     s.error = error
     s.operations = batch
     s.errors = errors

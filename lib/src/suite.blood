@@ -31,6 +31,7 @@ priv struct Case {
     concurrency: u64 = 1
     requests: u64 = 100
     batch: u64 = 1
+    target_batch_ns: u64 = 0
     fixture: str = ""
 }
 
@@ -39,6 +40,8 @@ pub struct Suite {
     pub repeats: u64 = 6
     pub timeout_ms: u64 = 5000
     pub conditions: str = ""
+    /// Opt in to sizing simple bench batches from the first warmup round.
+    pub target_batch_ns: u64 = 0
     priv entries: Vec<Case> = []
     priv selected: str = ""
     priv expected_fixture: str = ""
@@ -129,7 +132,10 @@ pub struct Fixture<C, F, R> {
     pub teardown: Option<fn(C, view F) -> ()> = .None
 }
 
-priv fn native_case(mut s: Suite, name: str, batch: u64, key: str, execute: () -> Sample) {
+priv const SIMPLE_BATCH: u64 = 128
+priv const MAX_SIMPLE_BATCH: u64 = 65536
+
+priv fn native_case(mut s: Suite, name: str, batch: u64, target_ns: u64, key: str, execute: () -> Sample) {
     let id = case_id(mut s, name)
     let input = "${s.params}:$key"
     let fixture = "${std.Hash.hash(input)}"
@@ -144,20 +150,25 @@ priv fn native_case(mut s: Suite, name: str, batch: u64, key: str, execute: () -
         }
         s.reply = .Some(Reply { id: id.clone(), fixture: fixture.clone(), sample })
     }
-    s.entries.push(Case { id, kind: "native", fixture, batch })
+    s.entries.push(Case { id, kind: "native", fixture, batch, target_batch_ns: target_ns })
 }
 
 /// A small batch amortizes clock overhead; returned values are consumed after timing.
 pub fn Suite.bench<R: std.Hash>(mut s: Suite, name: str, body: () -> R) {
-    native_case(mut s, name, 128, "simple") {
-        measure((), 128, { _ => () }, { _ => body() }, { _, _, _ => "" }, { _, _ => () })
+    let target = s.target_batch_ns
+    let key = if target == 0 { "simple" } else { "simple:$target" }
+    let batch = if target > 0 && s.expected_batch >= SIMPLE_BATCH && s.expected_batch <= MAX_SIMPLE_BATCH {
+        s.expected_batch
+    } else { SIMPLE_BATCH }
+    native_case(mut s, name, batch, target, key) {
+        measure((), batch, { _ => () }, { _ => body() }, { _, _, _ => "" }, { _, _ => () })
     }
 }
 
 pub fn Suite.fixture<C: std.Hash + std.Clone + std.Storable, F: std.Storable, R: std.Hash>(
     mut s: Suite, name: str, options: Fixture<C, F, R>, body: (mut F) -> R,
 ) {
-    native_case(mut s, name, options.batch, "${std.Hash.hash(options.param)}") {
+    native_case(mut s, name, options.batch, 0, "${std.Hash.hash(options.param)}") {
         let setup = options.setup
         let check = options.validate
         measure(options.param, options.batch,
@@ -182,6 +193,7 @@ priv fn case_error(c: Case, targets: Targets) -> str {
         return "invalid case ID"
     }
     if c.kind == "native" {
+        if c.target_batch_ns > 1000000000 { return "target_batch_ns must be at most 1000000000" }
         if c.batch == 0 || c.batch > 1000000 { return "expected batch 1..1000000" }
         return ""
     }

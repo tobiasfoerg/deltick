@@ -14,6 +14,7 @@ pub struct Sample {
     pub client_peak_bytes: i64
     pub heap_allocs: Option<u64> = .None
     pub heap_bytes: Option<u64> = .None
+    pub buffer_copies: Option<u64> = .None
 }
 
 pub fn empty() -> Sample {

@@ -1,5 +1,22 @@
 namespace bench
 
+test "calibration bounds the batch and uses the slower pilot of a pair" {
+    let a = empty()
+    a.ns = 100
+    a.operations = 128
+    let b = a.clone()
+    b.ns = 200
+    let pilots: Vec<Observation> = [
+        observe("base", 0, true, false, move a),
+        observe("head", 0, true, false, move b)
+    ]
+    assert(calibrated_batch(1000, pilots) == 640)
+    assert(calibrated_batch(50, pilots) == 128)
+    assert(calibrated_batch(1000000000, pilots) == 65536)
+    pilots[0].sample.error = "failed"
+    assert(calibrated_batch(1000, pilots) == 128)
+}
+
 test "typed suite fails closed before dispatch on duplicate ID" {
     provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
         let suite = Suite {}

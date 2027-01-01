@@ -22,6 +22,20 @@ priv fn sample_case(c: Case, target: str, timeout_ms: u64) -> Sample needs { std
     http(w, timeout_ms)
 }
 
+/// Use the slower side's elapsed time to limit work. Both sides must measure
+/// the same operation count because the paired verdict compares whole batches.
+priv fn calibrated_batch(target_ns: u64, pilots: Vec<Observation>) -> u64 {
+    let elapsed: u64 = 0
+    for row in pilots {
+        if !row.sample.error.is_empty() || row.sample.ns == 0 { return SIMPLE_BATCH }
+        if row.sample.ns > elapsed { elapsed = row.sample.ns }
+    }
+    if elapsed == 0 || elapsed >= target_ns { return SIMPLE_BATCH }
+    // target_ns is bounded to one second by case_error.
+    let count = (target_ns * SIMPLE_BATCH + elapsed - 1) / elapsed
+    if count > MAX_SIMPLE_BATCH { MAX_SIMPLE_BATCH } else { count }
+}
+
 priv fn architecture() -> str needs { std.sys.Env } {
     if std.os.host_arch() is .Some(cpu) {
         if cpu == .Aarch64 { return "arm64" }
@@ -48,7 +62,8 @@ pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.s
     let paired = targets.head.is_some()
     let candidate = targets.head.clone() ?? ""
     let width: u64 = if paired { 2 } else { 1 }
-    for c in suite.entries {
+    for entry in suite.entries {
+        let c = entry.clone()
         let rows: Vec<Observation> = []
         for i in 0..(suite.warmup + suite.repeats) {
             let warmup = i < suite.warmup
@@ -68,6 +83,9 @@ pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.s
                 rows.push(observe(side, round, warmup, c.kind == "http", move s))
             }
             if !report.error.is_empty() { break }
+            if warmup && i == 0 && c.target_batch_ns > 0 {
+                c.batch = calibrated_batch(c.target_batch_ns, rows)
+            }
         }
         let item = summarize(c, paired, move rows)
         if item.failed_samples > 0 { report.ok = false }

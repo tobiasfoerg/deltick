@@ -39,6 +39,7 @@ priv fn teardown(_case: Input, _values: view Vec<u64>) {
 }
 
 priv fn define(mut s: bench.Suite) {
+    s.target_batch_ns = 100000
     s.describe("io") { b =>
         b.command("echo", bench.Command {
             program: "/bin/echo", args: ["hello"], stdout: .Some("hello\n")

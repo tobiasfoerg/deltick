@@ -4,18 +4,26 @@ Benchmark commands, HTTP services and native functions. Write the suite in Blood
 
 ## Quickstart
 
-Use **Blood 0.0.30** with its native build prerequisites. The CLI has no script runtime or external package dependencies. Workloads can use their own languages and runtimes. Run these commands from the repository root:
+Build with **Blood 0.0.30** and its native build prerequisites. The compiled executable runs without a Blood compiler or script runtime. It uses `std.perf` directly and starts only the selected workload processes and its own isolated workers. Run these commands from the repository root:
 
 ```sh
 mkdir -p out
 blood build cli.main --release -o out/blood-bench
 blood build web_server.main --release -o out/web_server
 ./out/blood-bench check
-./out/blood-bench run
-./out/blood-bench run --filter math/sum/ --json > out/native-report.json
+./out/blood-bench
+./out/blood-bench --filter math/sum/ --json > out/native-report.json
+./out/blood-bench compare --filter echo --base /bin/echo --head /bin/../bin/echo
 ```
 
-`check` validates registrations and lists IDs without launching workloads, setting up fixtures or sending requests. `--filter` selects a case-sensitive substring of an ID. An empty selection is an error. `--json` prints the selected IDs for `check` or one report for `run`, including failed measurements. Diagnostics go to stderr. Exit codes: `0` success, `1` failed or cancelled run, `2` invalid input or infrastructure error. An inconclusive result or slowdown does not fail CI.
+| Invocation | What it does |
+|---|---|
+| `blood-bench --help` | Show usage without registering or executing cases. |
+| `blood-bench check` | Validate registrations and list IDs without launching workloads, setting up fixtures or sending requests. |
+| `blood-bench [options]` | Execute the compiled suite. Use `--filter math/simple` for the pure microbenchmark. |
+| `blood-bench compare --base A --head B` | Require two targets and alternate their order. The same flags also work directly on the default invocation. |
+
+`--filter` selects a case-sensitive substring of an ID. An empty selection is an error. `--json` prints the selected IDs for `check` or one report for execution, including failed measurements. Diagnostics go to stderr. Exit codes: `0` success, `1` failed or cancelled run, `2` invalid input or infrastructure error. An inconclusive result or slowdown does not fail CI.
 
 ## Write a suite
 
@@ -23,6 +31,7 @@ The [compiled example](examples/suite/main.blood) groups workloads with `describ
 
 ```blood
 priv fn define(mut s: bench.Suite) {
+    s.target_batch_ns = 100000
     s.describe("math") { b =>
         b.bench("simple") { std.u64.black_box(42u64).isqrt() }
         b.each([32u64, 1024u64]) { c, size =>
@@ -47,7 +56,9 @@ IDs combine group names, the benchmark name and parameter labels, for example `m
 
 ### Functions and fixtures
 
-`bench` batches 128 calls and consumes their results. For correctness checks or custom batches use `fixture`. Its generic arguments are parameter, fixture and result types. In the example `range(move size: u64)` creates an owned vector, `sum` takes a mutable borrow and returns a `u64`, and `check_sum` reads the size, fixture and result. The compiler checks all three signatures together. Both `math/sum` and `math/reverse` use the same options and inputs. Filter by `/32` to see both alongside the copy benchmark.
+`bench` repeats a scoped operation and consumes its results. The default batch is 128 calls. Set `s.target_batch_ns` before registering simple benchmarks to opt into [warmup-based calibration](#comparisons-and-run-policy). Keep these operations repeatable and use `black_box` on predictable inputs to discourage constant folding.
+
+For correctness checks or fixed custom batches use `fixture`. Its generic arguments are parameter, fixture and result types. In the example `range(move size: u64)` creates an owned vector, `sum` takes a mutable borrow and returns a `u64`, and `check_sum` reads the size, fixture and result. The compiler checks all three signatures together. Both `math/sum` and `math/reverse` use the same options and inputs. Filter by `/32` to see both alongside the copy benchmark.
 
 The example also uses a typed record, a custom label and explicit teardown:
 
@@ -73,14 +84,14 @@ Blood 0.0.30 stores setup, validation and teardown as noncapturing function poin
 This smoke test compares two paths to the same command:
 
 ```sh
-./out/blood-bench run --filter echo --base /bin/echo
-./out/blood-bench run --filter echo --base /bin/echo --head /bin/../bin/echo
+./out/blood-bench --filter echo --base /bin/echo
+./out/blood-bench compare --filter echo --base /bin/echo --head /bin/../bin/echo
 ```
 
 For native comparisons, compile the same suite against each revision. For example, with two builds in `out/`:
 
 ```sh
-./out/blood-bench run --filter sum/ --base ./out/base --head ./out/head --json
+./out/blood-bench compare --filter sum/ --base ./out/base --head ./out/head --json
 ```
 
 Use distinct target strings and select one target type with `--filter`. A command or managed service target replaces the executable only. External HTTP targets replace the authority (`host:port`), preserving the path and query. Native targets are suite executables; the harness rejects missing cases, mismatched input fingerprints or different batch counts. Build with comparable flags. Record revision IDs and workload build settings with `--base-rev`, `--head-rev` and `--build`; these are user-supplied labels.
@@ -92,7 +103,10 @@ Set these fields on `s` in `define`. The CLI can override the first three with `
 | `warmup` | 1 | Unscored invocations per side, 0–100 |
 | `repeats` | 6 | Measured rounds, 1–1000; even for a comparison |
 | `timeout_ms` | 5000 | Per-sample budget, 1–3600000 ms, plus cleanup |
+| `target_batch_ns` | 0 | Target duration for simple `bench` batches, 0–1000000000 ns; zero disables calibration |
 | `conditions` | empty | Public reproduction notes |
+
+With calibration enabled, the first warmup uses 128 operations per side. The runner scales the count once from the slower side's duration, rounding up and clamping to 128–65536. All later batches use that same count on both sides. A failed pilot leaves the count at 128 and fails the run. `--warmup 0` skips calibration. The target is approximate: a short pilot can be noisy, and memory for stored results grows with the batch. Fixture, command and HTTP counts never change. The report records `target_batch_ns`, the measured `operations_per_sample` and the actual `sample.operations` for each warmup.
 
 Cases run serially. Each comparison round runs both sides, alternating base/head then head/base. The measured order restarts after warmup. A failed side excludes its whole pair; a failed warmup also fails the run. Raw observations retain order, side, round, warmup and inclusion flags. To measure a first invocation, use zero warmups and one single-version repeat. Each command, managed server and native worker gets a fresh process. Warmups may prime shared caches; no disk cache flushing, CPU pinning or external state reset is performed.
 
@@ -130,7 +144,7 @@ Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, 
 
 - `cpu_us` is user plus system CPU in microseconds. `peak_bytes` is peak resident memory. Commands, native workers and managed servers use `wait4` for the direct child over its lifetime, including startup and teardown. The OS may include children it waited for. This is not a process-tree total. External server metrics are unavailable.
 - HTTP `client_cpu_us` is process CPU consumed during load. `client_peak_bytes` is the runner's lifetime high-water mark, including prior samples. `client_cpu_busy` flags CPU time at least 90% of load wall time; check whether the single-threaded client is limiting throughput. Run the library in a dedicated process.
-- Native `heap_allocs` and `heap_bytes` use `std.perf.Span` counters for the timed thread and whole batch. These are cumulative Blood heap allocations, not live memory. `null` means unavailable. CPU and RSS use `-1` for unavailable measurements.
+- Native `heap_allocs`, `heap_bytes` and `buffer_copies` use `std.perf.Span` counters for the timed thread and whole batch. They count cumulative Blood allocations, allocated bytes and buffer copies. `null` means unavailable. CPU and RSS use `-1` for unavailable measurements. Warmups cannot preserve worker-local state across processes. The CLI does not collect live heap profiles, call stacks or assembly.
 - The runner monitors INT, TERM and HUP between samples. Cancellation waits for the current sample to finish or time out, then stops scheduling. Owned process groups are forcibly cleaned up. A process that creates a new session or leaves the group can escape. An uncatchable kill or a harness crash can interrupt cleanup. Use foreground servers and isolated test data.
 - Target: 64-bit macOS and Linux. Verified on Apple Silicon macOS; Linux remains unverified. The library uses Blood's standard POSIX services and a `getrusage` binding for the 64-bit Darwin/Linux ABI. No Windows support.
 

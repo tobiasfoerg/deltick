@@ -1,5 +1,23 @@
 namespace bench
 
+test "calibration accepts bounded simple batches and never resizes fixtures" {
+    let s = Suite { selected: "simple", expected_batch: 256, target_batch_ns: 100000 }
+    s.bench("simple") { std.u64.black_box(42u64) }
+    assert(s.entries[0].batch == 256)
+    let fixed = Suite { selected: "fixed", expected_batch: 256, target_batch_ns: 100000 }
+    fixed.fixture("fixed", Fixture<u64, u64, u64> {
+        param: 2, setup: unreachable_setup, validate: check_square
+    }) { f => square(mut f) }
+    let .Some(reply) = fixed.reply else {
+        assert(false)
+        return
+    }
+    assert(reply.sample.error.contains("batch mismatch"))
+    let invalid = Suite { target_batch_ns: std.u64.MAX }
+    invalid.bench("bad") { 1u64 }
+    assert(validate(invalid, Targets {}).contains("target_batch_ns"))
+}
+
 priv fn text_setup(move input: str) -> str { move input }
 priv fn text_validate(input: str, f: view str, result: view u64) -> str {
     if input == f && result == f.len() { "" } else { "wrong length" }
