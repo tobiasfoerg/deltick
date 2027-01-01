@@ -1,0 +1,280 @@
+namespace bench
+
+test "nearest-rank percentiles preserve raw latency order" {
+    let values: [u64] = [40u64, 10u64, 30u64, 20u64]
+    assert(nearest_rank_ns(values, 50u64) == .Some(20u64))
+    assert(nearest_rank_ns(values, 95u64) == .Some(40u64))
+    assert(nearest_rank_ns(values, 100u64) == .Some(40u64))
+    assert(nearest_rank_ns(values, 0u64).is_none())
+    assert(nearest_rank_ns(values, 101u64).is_none())
+    assert(nearest_rank_ns([], 50u64).is_none())
+    assert(percentile_ns(values, .None, 50u64) == .Some(20u64))
+    assert(percentile_ns(values, .None, 99u64) == .Some(40u64))
+}
+
+test "latency histogram bounds relative error and covers the full u64 range" {
+    let r = latency_recorder()
+    let probes: [u64] = [
+        0u64, 1u64, 63u64, 64u64, 65u64, 127u64, 128u64, 129u64, 255u64, 256u64,
+        1000u64, 1_000_000u64, 1_000_000_000u64, std.u64.MAX
+    ]
+    for v in probes {
+        let index = latency_bucket_index(v)
+        assert(index < LATENCY_HISTOGRAM_BUCKETS)
+        let upper = latency_bucket_upper(index)
+        assert(upper >= v)
+        if v < 128u64 {
+            assert(upper == v)
+        } else {
+            assert(upper - v <= v / LATENCY_BUCKET_SUBDIVISIONS)
+        }
+        record_latency(mut r, v)
+    }
+    assert(latency_bucket_index(std.u64.MAX) == LATENCY_HISTOGRAM_BUCKETS - 1u64)
+    assert(latency_bucket_upper(LATENCY_HISTOGRAM_BUCKETS - 1u64) == std.u64.MAX)
+    for exponent in 6..64 {
+        let start = 1u64 << exponent
+        let index = latency_bucket_index(start)
+        assert(index < LATENCY_HISTOGRAM_BUCKETS)
+        let upper = latency_bucket_upper(index)
+        assert(upper >= start)
+        assert(upper - start <= start / LATENCY_BUCKET_SUBDIVISIONS)
+    }
+    let (raw, hist) = finish_latency(mut r)
+    assert(raw.len() == probes.len())
+    assert(hist.count == probes.len())
+    let sum: u64 = 0u64
+    let previous: u64 = 0u64
+    let first = true
+    for bucket in hist.buckets {
+        if !first { assert(bucket.upper_ns > previous) }
+        first = false
+        previous = bucket.upper_ns
+        sum += bucket.count
+    }
+    assert(sum == hist.count)
+    assert(hist.quantile_ns(50u64) == .Some(129u64))
+}
+
+test "large loads bound raw latency while histogram keeps tail percentiles" {
+    let r = latency_recorder()
+    for _ in 0..LATENCY_RAW_LIMIT {
+        record_latency(mut r, 1000u64)
+    }
+    for _ in 0..1000u64 {
+        record_latency(mut r, 100_000u64)
+    }
+    let total = LATENCY_RAW_LIMIT + 1000u64
+    let (raw, hist) = finish_latency(mut r)
+    assert(raw.len() == LATENCY_RAW_LIMIT)
+    assert(hist.count == total)
+    assert(hist.buckets.len() <= LATENCY_HISTOGRAM_BUCKETS)
+    let .Some(p50) = percentile_ns(raw, .Some(hist.clone()), 50u64) else { assert(false); return }
+    assert(p50 >= 1000u64 && p50 <= 1000u64 + 1000u64 / 64u64)
+    let .Some(p95) = percentile_ns(raw, .Some(hist.clone()), 95u64) else { assert(false); return }
+    let .Some(p99) = percentile_ns(raw, .Some(hist.clone()), 99u64) else { assert(false); return }
+    assert(p95 >= p50 && p99 >= p95)
+    assert(p99 > 100_000u64 && p99 <= 100_351u64)
+    // The truncated raw vector alone would report 1000 ns for p99.
+    assert(nearest_rank_ns(raw, 99u64) == .Some(1000u64))
+    // Small observations stay exact even through the histogram path.
+    let small = latency_recorder()
+    for v in [10u64, 20u64, 30u64, 40u64] {
+        record_latency(mut small, v)
+    }
+    let (_small_raw, small_hist) = finish_latency(mut small)
+    assert(small_hist.quantile_ns(50u64) == .Some(20u64))
+    assert(small_hist.quantile_ns(95u64) == .Some(40u64))
+}
+
+@derive(Copy)
+priv struct HgServerCfg {
+    raw: i32
+    split: bool
+}
+
+priv fn hg_has_head_end(view: [u8]) -> bool {
+    let n: u64 = view.len()
+    if n < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn hg_request_path(buf: std.bytes.Bytes) -> str {
+    let view = buf.view_of()
+    let text = try { std.text.from_utf8_slice(view)? } catch { std.Malformed { .. } => return "/" }
+    let lines = text.lines()
+    if lines.len() == 0u64 { return "/" }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return "/" }
+    parts[1].clone()
+}
+
+priv fn hg_read_path(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(conn, false)
+    let buf = std.bytes.Bytes.new()
+    let got = false
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let r = try std.sys.Net.recv_upto(conn, mut buf, 4096u64)
+        let n: u64 = match r {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { break }
+        if hg_has_head_end(buf.view_of()) {
+            got = true
+            break
+        }
+        i += 1u64
+    }
+    if got { hg_request_path(buf) } else { "" }
+}
+
+priv fn hg_send(conn: std.os.Fd, text: str) -> () needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    let _ = try std.sys.Net.send(conn, out.view_of())
+}
+
+priv fn hg_respond(conn: std.os.Fd, path: str, split: bool) -> () needs { std.sys.Net, std.sys.Clock } {
+    if path == "/ready" {
+        hg_send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+    if split {
+        hg_send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+        std.sys.Clock.sleep(std.time.millis(80i64))
+        hg_send(conn, "ok")
+    } else {
+        std.sys.Clock.sleep(std.time.millis(80i64))
+        hg_send(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    }
+}
+
+priv fn hg_thread(move cfg: HgServerCfg) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let lst = std.os.from_raw(cfg.raw)
+    let _ = try std.sys.Net.set_nonblocking(lst, true)
+    let opened = try std.sys.Poll.open()
+    let p: std.sys.Poller = match opened {
+        .Ok(po) => po,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move lst)
+            return 1u64
+        },
+    }
+    let _ = try std.sys.Poll.register(mut p, lst.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let idle_ns: u64 = 200_000_000u64
+    let last = std.sys.Clock.now()
+    let hard_end: u64 = last + 10_000_000_000u64
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let running = true
+    while running {
+        let now = std.sys.Clock.now()
+        if now >= hard_end || now - last >= idle_ns { break }
+        let wait_ns = idle_ns - (now - last)
+        let w = try std.sys.Poll.wait(mut p, mut events, .Some(wait_ns))
+        let n: u64 = match w {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { continue }
+        let accepting = true
+        while accepting {
+            let acc = try std.sys.Net.accept(lst)
+            match acc {
+                .Ok(fd) => {
+                    let path = hg_read_path(fd)
+                    if !path.is_empty() { hg_respond(fd, path, cfg.split) }
+                    std.sys.Net.close_quiet(move fd)
+                    last = std.sys.Clock.now()
+                },
+                .Err(_) => accepting = false,
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut p)
+    std.sys.Net.close_quiet(move lst)
+    0u64
+}
+
+priv fn hg_listen() -> Option<(i32, u16)> needs { std.sys.Host, std.os.Libc } {
+    let lst: std.os.Fd = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }) {
+        .Ok(fd) => fd,
+        .Err(_) => return Option.None,
+    }
+    let port: u16 = match try std.sys.Net.local_port(lst) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move lst)
+            return Option.None
+        },
+    }
+    Option.Some((std.os.into_raw(move lst), port))
+}
+
+priv fn hg_error_sample(message: str) -> Sample {
+    Sample {
+        ns: 0u64, error: message.clone(), operations: 0u64, errors: 0u64, latency_ns: Vec.new<u64>(),
+        startup_ns: 0u64, cpu_us: -1i64, peak_bytes: -1i64, client_cpu_us: -1i64, client_peak_bytes: -1i64
+    }
+}
+
+priv fn hg_fixture_run(split: bool, body: (u16) -> Sample) -> Sample needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads } {
+    let .Some((raw, port)) = hg_listen() else { return hg_error_sample("fixture listen failed") }
+    let spawned = std.sys.Thread.spawn(HgServerCfg { raw, split }) { move c => hg_thread(c) }
+    match spawned {
+        .Ok(thread) => {
+            let result = body(port)
+            let joined = std.sys.Thread.join(move thread)
+            let _ = joined
+            result
+        },
+        .Err(_) => {
+            let fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            hg_error_sample("fixture thread spawn failed")
+        },
+    }
+}
+
+test "http records TTFB separately from completion latency" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, UsageSys } {
+        let split = hg_fixture_run(true) { port =>
+            http(Web {
+                url: "http://127.0.0.1:${port}/load", ready: "/ready", body: "ok", status: 200u64,
+                concurrency: 1u64, requests: 1u64, server: []
+            }, 2000u64)
+        }
+        assert(split.error.is_empty())
+        assert(split.operations == 1u64 && split.errors == 0u64)
+        assert(split.latency_ns.len() == 1u64 && split.ttfb_ns.len() == 1u64)
+        assert(split.latency_histogram is .Some(_))
+        assert(split.ttfb_histogram is .Some(_))
+        let .Some(split_hist) = split.latency_histogram else { assert(false); return }
+        let .Some(split_ttfb) = split.ttfb_histogram else { assert(false); return }
+        assert(split_hist.count == 1u64 && split_ttfb.count == 1u64)
+        let .Some(completion) = percentile_ns(split.latency_ns, split.latency_histogram, 50u64) else { assert(false); return }
+        let .Some(ttfb) = percentile_ns(split.ttfb_ns, split.ttfb_histogram, 50u64) else { assert(false); return }
+        assert(completion >= ttfb + 30_000_000u64)
+
+        let delayed = hg_fixture_run(false) { port =>
+            http(Web {
+                url: "http://127.0.0.1:${port}/load", ready: "/ready", body: "ok", status: 200u64,
+                concurrency: 1u64, requests: 1u64, server: []
+            }, 2000u64)
+        }
+        assert(delayed.error.is_empty())
+        assert(delayed.operations == 1u64 && delayed.errors == 0u64)
+        let .Some(headers_late) = percentile_ns(delayed.ttfb_ns, delayed.ttfb_histogram, 50u64) else { assert(false); return }
+        let .Some(delayed_done) = percentile_ns(delayed.latency_ns, delayed.latency_histogram, 50u64) else { assert(false); return }
+        assert(headers_late > 50_000_000u64)
+        assert(delayed_done >= headers_late)
+    }
+}

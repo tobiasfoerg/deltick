@@ -6,7 +6,16 @@ pub struct Sample {
     pub error: str
     pub operations: u64
     pub errors: u64
+    /// Completion latency observations in ns. Complete for normal loads;
+    /// bounded to LATENCY_RAW_LIMIT entries for large loads.
     pub latency_ns: Vec<u64>
+    /// Time-to-first-byte observations in ns for requests that received at
+    /// least one response byte. Bounded to LATENCY_RAW_LIMIT entries.
+    pub ttfb_ns: Vec<u64> = []
+    /// Completion latency histogram, present for HTTP load samples.
+    pub latency_histogram: Option<LatencyHistogram> = .None
+    /// Time-to-first-byte histogram, present for HTTP load samples.
+    pub ttfb_histogram: Option<LatencyHistogram> = .None
     pub startup_ns: u64
     pub cpu_us: i64
     pub peak_bytes: i64

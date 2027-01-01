@@ -33,6 +33,18 @@ priv fn binary(path: str, size: u64) -> bench.HttpInput {
 
 priv fn persistent(mut s: bench.Suite) {
     let url = "http://127.0.0.1:18081/"
+    s.http("scenario", bench.Http {
+        url: url.clone(), ready: "/health", concurrency: 1, keep_alive: true, requests: 6,
+        inputs: [
+            bench.HttpInput {
+                path: "/upload", method: "POST", request_body: [0u8, 255u8, 42u8],
+                headers: [bench.HttpHeader { name: "X-Fixture", value: "upload" }],
+                status: 201, bytes: [],
+                response_headers: [bench.HttpHeader { name: "x-result", value: "stored" }]
+            },
+            binary("/b", 256)
+        ]
+    })
     for lanes in [1u64, 8u64] {
         s.http("reuse/$lanes", bench.Http {
             url: url.clone(), ready: "/health", concurrency: lanes, requests: 32, warmup_requests: 16,

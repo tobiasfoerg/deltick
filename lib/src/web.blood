@@ -49,6 +49,8 @@ priv struct Conn {
     started_ns: u64
     next: u64 = 0
     input: u64 = 0
+    first_byte_ns: u64 = 0
+    saw_byte: bool = false
     response: Response = Response {}
 }
 
@@ -56,43 +58,14 @@ priv struct Outcome {
     operations: u64
     errors: u64
     finished: u64
-    latencies: Vec<u64>
+    latency: LatencyRecorder
+    ttfb: LatencyRecorder
     first_error: str
     ns: u64
     connections: u64 = 0
     reused: u64 = 0
     cpu_us: i64 = -1
     listener: Option<ListenerUsage> = .None
-}
-
-priv fn valid_mime(value: Option<str>) -> bool {
-    if value is .Some(mime) {
-        return !mime.trim().is_empty() && mime.len() <= 8192 &&
-            !mime.contains("\r") && !mime.contains("\n") && !mime.contains("\0")
-    }
-    true
-}
-
-priv fn input_error(inputs: Vec<HttpInput>, status: u64, body: str, mime: Option<str>, warmup: u64) -> str {
-    if warmup > 100000 { return "expected at most 100000 warmup requests" }
-    if status < 200 || status > 599 { return "invalid HTTP status" }
-    if !valid_mime(mime) { return "invalid Content-Type expectation" }
-    if body.len() > MAX_RESPONSE_BYTES { return "expected body too large" }
-    if !inputs.is_empty() && (!body.is_empty() || mime.is_some() || status != 200) {
-        return "set body bytes, status and Content-Type on each HTTP input"
-    }
-    if inputs.len() > 100000 { return "too many HTTP inputs" }
-    let total: u64 = 0
-    for input in inputs {
-        if !input.path.starts_with("/") || input.path.starts_with("//") || !path_safe(input.path) ||
-            input.path.contains("#") || input.path.len() > 8192 { return "invalid HTTP input path" }
-        if input.status < 200 || input.status > 599 { return "invalid HTTP input status" }
-        if !valid_mime(input.content_type) { return "invalid Content-Type expectation" }
-        if input.bytes.len() > MAX_RESPONSE_BYTES { return "expected body too large" }
-        total += input.bytes.len() + input.path.len()
-        if total > 67108864 { return "HTTP inputs exceed 64 MiB" }
-    }
-    ""
 }
 
 priv fn path_safe(s: str) -> bool {
@@ -143,18 +116,6 @@ priv fn prepare_target(url: str, ready: str) -> (Option<Target>, str) {
         std.text.join([host.clone(), ":", "${port}"], "")
     }
     (Option.Some(Target { addr, host_header, path, ready_path }), "")
-}
-
-priv fn build_request(path: str, host_header: str, keep_alive: bool) -> std.bytes.Bytes {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("GET ")
-    b.push_str(path)
-    b.push_str(" HTTP/1.1\r\nHost: ")
-    b.push_str(host_header)
-    b.push_str("\r\nUser-Agent: blood-bench/0.1\r\nAccept: */*\r\nConnection: ")
-    b.push_str(if keep_alive { "keep-alive" } else { "close" })
-    b.push_str("\r\n\r\n")
-    b
 }
 
 priv fn find_header_end(view: [u8]) -> i64 {
@@ -293,7 +254,8 @@ priv fn conclude(mut p: std.sys.Poller, mut c: Conn, ok: bool, msg: str, now: u6
     if !ok || !c.response.persistent { disconnect(mut c) }
     c.phase = PHASE_IDLE
     c.buf.clear()
-    out.latencies.push(elapsed)
+    record_latency(mut out.latency, elapsed)
+    if c.saw_byte { record_latency(mut out.ttfb, c.first_byte_ns) }
     out.finished += 1u64
     if ok {
         out.operations += 1u64
@@ -335,6 +297,11 @@ priv fn read_more(mut c: Conn, want: HttpInput, deadline_ns: u64) -> Option<str>
         let _ = std.os.into_raw(move fd)
         match move res {
             .Ok(n) => {
+                if n > 0u64 && !c.saw_byte {
+                    let now = std.sys.Clock.now()
+                    c.saw_byte = true
+                    c.first_byte_ns = if now > c.started_ns { now - c.started_ns } else { 0u64 }
+                }
                 let error = receive(mut c, want, n == 0)
                 if error.is_some() || c.phase == PHASE_DONE { return error }
             },
@@ -351,6 +318,8 @@ priv fn begin_attempt(mut p: std.sys.Poller, mut c: Conn, idx: u64, target: Targ
     c.buf.clear()
     c.sent = 0u64
     c.started_ns = now
+    c.first_byte_ns = 0u64
+    c.saw_byte = false
     c.response = Response {}
     if c.fd >= 0 {
         c.phase = PHASE_SENDING
@@ -378,7 +347,7 @@ priv fn begin_attempt(mut p: std.sys.Poller, mut c: Conn, idx: u64, target: Targ
 
 priv fn drive(target: Target, inputs: Vec<HttpInput>, keep_alive: bool, warmup: u64, requests: u64, concurrency: u64, deadline_ns: u64, pid: u64) -> Outcome needs { std.sys.Host, std.os.Libc, UsageSys } {
     let reqs: Vec<std.bytes.Bytes> = []
-    for input in inputs { reqs.push(build_request(input.path, target.host_header, keep_alive)) }
+    for input in inputs { reqs.push(encode_http_request(input, target.host_header, keep_alive)) }
     let conns: Vec<Conn> = []
     for _ in 0..concurrency {
         conns.push(Conn {
@@ -390,7 +359,7 @@ priv fn drive(target: Target, inputs: Vec<HttpInput>, keep_alive: bool, warmup: 
         if pilot.errors > 0 {
             for c in mut conns { disconnect(mut c) }
             return Outcome {
-                operations: 0, errors: 0, finished: 0, latencies: [], ns: 0,
+                operations: 0, errors: 0, finished: 0, latency: latency_recorder(), ttfb: latency_recorder(), ns: 0,
                 first_error: "HTTP warmup failed: ${pilot.first_error}"
             }
         }
@@ -411,7 +380,10 @@ priv fn drive(target: Target, inputs: Vec<HttpInput>, keep_alive: bool, warmup: 
 
 priv fn load_round(target: Target, inputs: Vec<HttpInput>, reqs: Vec<std.bytes.Bytes>, keep_alive: bool, mut conns: Vec<Conn>, requests: u64, deadline_ns: u64) -> Outcome needs { std.sys.Host, std.os.Libc } {
     let started = std.sys.Clock.now()
-    let out = Outcome { operations: 0u64, errors: 0u64, finished: 0u64, latencies: [], first_error: "", ns: 0u64 }
+    let out = Outcome {
+        operations: 0u64, errors: 0u64, finished: 0u64,
+        latency: latency_recorder(), ttfb: latency_recorder(), first_error: "", ns: 0u64
+    }
     let slots_count = conns.len()
     if slots_count == 0u64 { return out }
     let opened = try std.sys.Poll.open()
@@ -577,7 +549,7 @@ priv fn http_inputs(w: Web, inputs: Vec<HttpInput>, timeout_ms: u64, pid: u64) -
         sample.error = "concurrency or request count too large"
         return sample
     }
-    sample.error = input_error(inputs, w.status, w.body, w.content_type, w.warmup_requests)
+    sample.error = validate_http_inputs(inputs, w.status, w.body, w.content_type, w.warmup_requests)
     if !sample.error.is_empty() { return sample }
     let (target_opt, parse_error) = prepare_target(w.url, w.ready)
     let target: Target = match target_opt {
@@ -667,7 +639,12 @@ priv fn http_inputs(w: Web, inputs: Vec<HttpInput>, timeout_ms: u64, pid: u64) -
     sample.ns = load.ns
     sample.operations = load.operations
     sample.errors = load.errors
-    sample.latency_ns = load.latencies
+    let (raw_latencies, latency_histogram) = finish_latency(mut load.latency)
+    let (raw_ttfb, ttfb_histogram) = finish_latency(mut load.ttfb)
+    sample.latency_ns = raw_latencies
+    sample.latency_histogram = .Some(latency_histogram)
+    sample.ttfb_ns = raw_ttfb
+    sample.ttfb_histogram = .Some(ttfb_histogram)
     if !load.first_error.is_empty() {
         sample.error = load.first_error
     } else if load.operations != w.requests || load.errors > 0u64 {

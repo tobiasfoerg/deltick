@@ -50,6 +50,8 @@ priv fn consume_response(mut r: Response, data: [u8], want: HttpInput) -> (u64, 
                         return (0, "unexpected Content-Type")
                     }
                 }
+                let header_error = response_header_error(data[0..pos], want.response_headers)
+                if !header_error.is_empty() { return (0, header_error) }
                 r.persistent = head.persistent
                 if head.no_body { r.framing = .Done }
                 else if head.chunked { r.framing = .Size }

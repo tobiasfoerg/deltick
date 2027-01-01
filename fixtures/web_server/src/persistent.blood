@@ -59,7 +59,10 @@ priv fn parse_request(head: str) -> Option<(str, bool)> {
     if lines.len() == 0u64 { return Option.None }
     let parts = lines[0].split(" ")
     if parts.len() < 3u64 { return Option.None }
-    if parts[0] != "GET" { return Option.None }
+    if parts[0] == "POST" && parts[1] == "/upload" {
+        if !head.contains("\r\nContent-Length: 3\r\n") && !head.ends_with("\r\nContent-Length: 3") { return .None }
+        if !lines.contains("X-Fixture: upload") { return .None }
+    } else if parts[0] != "GET" || parts[1] == "/upload" { return Option.None }
     if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" { return Option.None }
     let raw = parts[1].clone()
     if !raw.starts_with("/") { return Option.None }
@@ -83,6 +86,10 @@ priv fn parse_request(head: str) -> Option<(str, bool)> {
 
 priv fn build_response(mut out: std.bytes.Bytes, path: str, req_close: bool, pattern: [u8], chunk: [u8]) -> bool {
     let conn: str = if req_close { "close" } else { "keep-alive" }
+    if path == "/upload" {
+        out.push_str("HTTP/1.1 201 Created\r\nX-Result: stored\r\nContent-Length: 0\r\nConnection: $conn\r\n\r\n")
+        return req_close
+    }
     if path == "/health" {
         out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: ")
         out.push_str(conn)
@@ -320,7 +327,14 @@ priv fn pump_conn(mut p: std.sys.Poller, mut conns: Vec<Conn>, i: u64, readable:
                     .Ok(s) => s,
                     .Err(_) => "",
                 }
-                conns[i].input.consume(end + 4u64)
+                let count = end + 4u64
+                if head.starts_with("POST /upload ") {
+                    if conns[i].input.len() < count + 3 { break }
+                    let input = conns[i].input.view_of()
+                    if input[count] != 0 || input[count + 1] != 255 || input[count + 2] != 42 { head = "" }
+                    count += 3
+                }
+                conns[i].input.consume(count)
                 let parsed = parse_request(head)
                 match parsed {
                     .Some(pair) => {

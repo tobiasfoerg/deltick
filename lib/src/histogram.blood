@@ -1,0 +1,130 @@
+namespace bench
+
+/// Maximum number of raw latency observations retained in a sample.
+/// Normal loads keep complete `latency_ns` / `ttfb_ns` vectors; larger loads
+/// keep this bounded prefix and use the matching histogram for percentiles.
+pub const LATENCY_RAW_LIMIT: u64 = 4096
+
+/// Latencies below 128 ns are represented exactly. Above that, each power-of-two
+/// octave is split into 64 equal-width buckets, so a reported bucket upper bound
+/// overestimates the true value by less than 1/64 (1.5625%).
+pub const LATENCY_BUCKET_SUBDIVISIONS: u64 = 64
+
+priv const LATENCY_HISTOGRAM_BUCKETS: u64 = 3776
+
+@derive(Copy, std.Json)
+pub struct LatencyBucket {
+    /// Inclusive upper bound of this bucket in nanoseconds.
+    pub upper_ns: u64
+    pub count: u64
+}
+
+/// Fixed-memory log-linear latency histogram.
+/// A percentile returns the inclusive upper bound of the bucket containing the
+/// nearest-rank observation. See `LATENCY_BUCKET_SUBDIVISIONS` for error bounds.
+@derive(std.Json)
+pub struct LatencyHistogram {
+    /// Total number of recorded observations, including observations omitted
+    /// from the bounded raw prefix.
+    pub count: u64
+    /// Non-empty buckets ordered by increasing upper bound.
+    pub buckets: Vec<LatencyBucket>
+}
+
+/// Bounded collector used while driving an HTTP load.
+priv struct LatencyRecorder {
+    raw: Vec<u64>
+    counts: Vec<u64>
+    count: u64
+}
+
+priv fn latency_recorder() -> LatencyRecorder {
+    LatencyRecorder {
+        raw: Vec.new<u64>(),
+        counts: Vec.filled<u64>(LATENCY_HISTOGRAM_BUCKETS, 0u64),
+        count: 0u64
+    }
+}
+
+priv fn latency_bucket_index(value: u64) -> u64 {
+    if value < LATENCY_BUCKET_SUBDIVISIONS { return value }
+    let exponent = 63u64 - std.u64.leading_zeros(value)
+    let shift = exponent - 6u64
+    let sub = (value - (1u64 << exponent)) >> shift
+    64u64 + (exponent - 6u64) * LATENCY_BUCKET_SUBDIVISIONS + sub
+}
+
+priv fn latency_bucket_upper(index: u64) -> u64 {
+    if index < LATENCY_BUCKET_SUBDIVISIONS { return index }
+    let offset = index - LATENCY_BUCKET_SUBDIVISIONS
+    let exponent = 6u64 + offset / LATENCY_BUCKET_SUBDIVISIONS
+    let sub = offset % LATENCY_BUCKET_SUBDIVISIONS
+    let width = 1u64 << (exponent - 6u64)
+    let low = (1u64 << exponent) + sub * width
+    low + (width - 1u64)
+}
+
+priv fn record_latency(mut r: LatencyRecorder, value: u64) {
+    if r.raw.len() < LATENCY_RAW_LIMIT {
+        r.raw.push(value)
+    }
+    let index = latency_bucket_index(value)
+    r.counts[index] += 1u64
+    r.count += 1u64
+}
+
+priv fn finish_latency(mut r: LatencyRecorder) -> (Vec<u64>, LatencyHistogram) {
+    let buckets: Vec<LatencyBucket> = []
+    for i in 0..LATENCY_HISTOGRAM_BUCKETS {
+        let count = r.counts[i]
+        if count != 0u64 {
+            buckets.push(LatencyBucket { upper_ns: latency_bucket_upper(i), count })
+        }
+    }
+    let raw = r.raw.clone()
+    let histogram = LatencyHistogram { count: r.count, buckets }
+    (raw, histogram)
+}
+
+priv fn nearest_rank_position(count: u64, pct: u64) -> u64 {
+    let hundreds = count / 100u64
+    let remainder = count % 100u64
+    hundreds * pct + (remainder * pct + 99u64) / 100u64
+}
+
+/// Nearest-rank percentile over raw nanosecond observations.
+/// `pct` is 1..=100; returns None for an empty input or out-of-range percent.
+pub fn nearest_rank_ns(values: [u64], pct: u64) -> Option<u64> {
+    if pct == 0u64 || pct > 100u64 || values.len() == 0u64 { return .None }
+    let sorted = values.to_vec()
+    sorted.sort()
+    let rank = nearest_rank_position(values.len(), pct)
+    .Some(sorted[rank - 1u64])
+}
+
+/// Nearest-rank percentile from the histogram's inclusive bucket upper bounds.
+/// `pct` is 1..=100; returns None for an empty histogram or out-of-range percent.
+pub fn LatencyHistogram.quantile_ns(h: LatencyHistogram, pct: u64) -> Option<u64> {
+    if pct == 0u64 || pct > 100u64 || h.count == 0u64 { return .None }
+    let rank = nearest_rank_position(h.count, pct)
+    let seen: u64 = 0u64
+    for bucket in h.buckets {
+        seen += bucket.count
+        if seen >= rank { return .Some(bucket.upper_ns) }
+    }
+    .None
+}
+
+/// Percentile for a sample's latency vector and optional histogram.
+/// Uses exact nearest rank whenever the raw vector is complete. If the bounded
+/// raw vector was truncated (the histogram has more observations than raw),
+/// uses the histogram's documented bucket upper bound instead.
+pub fn percentile_ns(raw: [u64], histogram: Option<LatencyHistogram>, pct: u64) -> Option<u64> {
+    if pct == 0u64 || pct > 100u64 { return .None }
+    if histogram is .Some(h) {
+        if raw.len() == 0u64 || h.count > raw.len() {
+            return h.quantile_ns(pct)
+        }
+    }
+    nearest_rank_ns(raw, pct)
+}

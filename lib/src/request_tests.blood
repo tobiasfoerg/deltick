@@ -1,0 +1,142 @@
+namespace bench
+
+priv fn request_text(bytes: std.bytes.Bytes) -> str {
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "<invalid utf-8>" }
+}
+
+test "typed HTTP requests encode methods, safe headers and connection policy" {
+    let get = encode_http_request(HttpInput { path: "/health", bytes: [] }, "localhost:8080", false)
+    assert(request_text(get) ==
+        "GET /health HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: blood-bench/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+    let post = encode_http_request(HttpInput {
+        path: "/items?q=1", bytes: [], method: "POST",
+        headers: [HttpHeader { name: "X-Trace", value: "abc" }, HttpHeader { name: "user-agent", value: "custom" }],
+        request_body: std.bytes.of_str("hello")
+    }, "localhost:8080", true)
+    assert(request_text(post) ==
+        "POST /items?q=1 HTTP/1.1\r\nHost: localhost:8080\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 5\r\nX-Trace: abc\r\nuser-agent: custom\r\n\r\nhello")
+    let patch = encode_http_request(HttpInput { path: "/x", bytes: [], method: "PATCH" }, "localhost:80", true)
+    assert(request_text(patch).contains("Content-Length: 0\r\n"))
+    for method in ["DELETE", "PUT", "OPTIONS"] {
+        let req = encode_http_request(HttpInput { path: "/", bytes: [], method: method.clone() }, "localhost:80", false)
+        assert(request_text(req).starts_with("${method} / HTTP/1.1\r\n"))
+    }
+    for method in ["PUT", "PATCH"] {
+        let req = encode_http_request(HttpInput {
+            path: "/", bytes: [], method: method.clone(), request_body: std.bytes.of_str("abc")
+        }, "localhost:80", false)
+        assert(request_text(req).contains("Content-Length: 3\r\n"))
+        assert(request_text(req).ends_with("\r\n\r\nabc"))
+    }
+    let get_body = encode_http_request(HttpInput {
+        path: "/", bytes: [], method: "GET", request_body: std.bytes.of_str("xy")
+    }, "localhost:80", false)
+    assert(request_text(get_body).contains("Content-Length: 2\r\n"))
+    assert(request_text(get_body).ends_with("\r\n\r\nxy"))
+}
+
+test "HTTP input validation rejects unsafe methods, headers and request payloads" {
+    let base = HttpInput { path: "/ok", bytes: [] }
+    assert(validate_http_input(base).is_empty())
+    for method in ["", "HEAD", "CONNECT", "get", "TRACE", "GE T", "GET\r\nX", "GET:", "G\tT"] {
+        let input = HttpInput { path: "/ok", bytes: [], method: method.clone() }
+        assert(validate_http_input(input).contains("method"))
+    }
+    for name in ["Bad Name", "X:Y", "X\r\nY", "", ":authority"] {
+        let input = HttpInput { path: "/ok", bytes: [], headers: [HttpHeader { name: name.clone(), value: "1" }] }
+        assert(validate_http_input(input).contains("header name"))
+    }
+    for value in ["a\r\nInjected: yes", "a\nb", "a\0b", "a\u{7f}b"] {
+        let input = HttpInput { path: "/ok", bytes: [], headers: [HttpHeader { name: "X-Test", value: value.clone() }] }
+        assert(validate_http_input(input).contains("header value"))
+    }
+    for reserved in [
+        "Host", "host", "Content-Length", "Transfer-Encoding", "Connection", "keep-alive",
+        "Proxy-Connection", "Upgrade", "TE", "Trailer", "Expect", "content-length"
+    ] {
+        let input = HttpInput { path: "/ok", bytes: [], headers: [HttpHeader { name: reserved.clone(), value: "x" }] }
+        assert(validate_http_input(input).contains("forbidden"))
+    }
+    let bad_assert = HttpInput {
+        path: "/ok", bytes: [],
+        response_headers: [
+            HttpHeader { name: "X-Test", value: "1" },
+            HttpHeader { name: "x-test", value: "2" }
+        ]
+    }
+    assert(validate_http_input(bad_assert).contains("duplicate"))
+    let bad_assert_value = HttpInput {
+        path: "/ok", bytes: [],
+        response_headers: [HttpHeader { name: "X-Test", value: "1\r\nX: 2" }]
+    }
+    assert(validate_http_input(bad_assert_value).contains("response header value"))
+}
+
+test "HTTP aggregate validation keeps legacy fallback rules and accepts request bodies" {
+    assert(validate_http_inputs([], 200, "ok", .None, 0).is_empty())
+    assert(!validate_http_inputs([], 200, "ok", .None, 100001).is_empty())
+    assert(!validate_http_inputs([], 199, "ok", .None, 0).is_empty())
+    assert(!validate_http_inputs([], 200, "ok", .Some("bad\r\nX"), 0).is_empty())
+    let inputs: Vec<HttpInput> = [HttpInput { path: "/ok", bytes: [] }]
+    assert(validate_http_inputs(inputs, 200, "body", .None, 0).contains("each HTTP input"))
+    assert(validate_http_inputs([HttpInput { path: "/ok", bytes: [], method: "HEAD" }], 200, "", .None, 0).contains("method"))
+    let body = HttpInput {
+        path: "/ok", bytes: [], method: "POST", request_body: [0u8, 255u8],
+        content_type: .Some("application/octet-stream")
+    }
+    assert(validate_http_inputs([body], 200, "", .None, 0).is_empty())
+}
+
+test "response header assertions require one exact trimmed value" {
+    let want = HttpInput {
+        path: "/", bytes: std.bytes.of_str("ok"),
+        response_headers: [
+            HttpHeader { name: "X-Trace", value: "abc" },
+            HttpHeader { name: "content-type", value: "text/plain" }
+        ]
+    }
+    let good = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Trace:   abc \r\nContent-Type: text/plain\r\n\r\nok")
+    let r = Response {}
+    let (_, err) = consume_response(mut r, good, want)
+    assert(err.is_empty() && r.matched == 2)
+
+    let missing = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nok")
+    let r1 = Response {}
+    let (_, e1) = consume_response(mut r1, missing, want)
+    assert(e1.contains("missing response header"))
+
+    let duplicate = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Trace: abc\r\nx-trace: abc\r\nContent-Type: text/plain\r\n\r\nok")
+    let r2 = Response {}
+    let (_, e2) = consume_response(mut r2, duplicate, want)
+    assert(e2.contains("duplicate response header"))
+
+    let wrong = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Trace: abcd\r\nContent-Type: text/plain\r\n\r\nok")
+    let r3 = Response {}
+    let (_, e3) = consume_response(mut r3, wrong, want)
+    assert(e3.contains("unexpected response header"))
+}
+
+test "HTTP threshold fields are registered and fingerprinted" {
+    let s = Suite.new()
+    s.http("gated", Http {
+        url: "http://127.0.0.1:8080/", body: "ok",
+        max_p95_ns: 2_000_000, min_correct_per_second: 100
+    })
+    assert(validate(s, Targets {}).is_empty())
+    assert(s.entries[0].max_p95_ns == 2_000_000)
+    assert(s.entries[0].min_correct_per_second == 100)
+    let other = Suite.new()
+    other.http("gated", Http {
+        url: "http://127.0.0.1:8080/", body: "ok",
+        max_p95_ns: 2_000_001, min_correct_per_second: 100
+    })
+    assert(std.Hash.hash(s.entries) != std.Hash.hash(other.entries))
+    let bad = Suite.new()
+    bad.http("bad", Http {
+        url: "http://127.0.0.1:8080/",
+        inputs: [HttpInput {
+            path: "/", bytes: [], headers: [HttpHeader { name: "Connection", value: "close" }]
+        }]
+    })
+    assert(validate(bad, Targets {}).contains("forbidden"))
+}
