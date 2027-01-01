@@ -20,103 +20,103 @@ priv fn release(_size: u64, _values: view Vec<u64>) {
     // Owned vectors drop automatically after teardown.
 }
 
-priv fn binary(path: str, size: u64) -> bench.HttpInput {
+priv fn binary(path: str, size: u64) -> deltick.HttpInput {
     let pattern: Vec<u8> = []
     for i in 0..256 { pattern.push(i.to_u8()) }
     let data = std.bytes.Bytes.with_capacity(size)
     for _ in 0..(size / 256) { data.push_bytes(pattern) }
-    bench.HttpInput {
+    deltick.HttpInput {
         path: path.clone(), bytes: std.bytes.Bytes.into_vec(move data),
         content_type: .Some("application/octet-stream")
     }
 }
 
-priv fn persistent(mut s: bench.Suite) {
+priv fn persistent(mut s: deltick.Suite) {
     let url = "http://127.0.0.1:18081/"
-    s.http("scenario", bench.Http {
+    s.http("scenario", deltick.Http {
         url: url.clone(), ready: "/health", concurrency: 1, keep_alive: true, requests: 6,
         inputs: [
-            bench.HttpInput {
+            deltick.HttpInput {
                 path: "/upload", method: "POST", request_body: [0u8, 255u8, 42u8],
-                headers: [bench.HttpHeader { name: "X-Fixture", value: "upload" }],
+                headers: [deltick.HttpHeader { name: "X-Fixture", value: "upload" }],
                 status: 201, bytes: [],
-                response_headers: [bench.HttpHeader { name: "x-result", value: "stored" }]
+                response_headers: [deltick.HttpHeader { name: "x-result", value: "stored" }]
             },
             binary("/b", 256)
         ]
     })
     for lanes in [1u64, 8u64] {
-        s.http("reuse/$lanes", bench.Http {
+        s.http("reuse/$lanes", deltick.Http {
             url: url.clone(), ready: "/health", concurrency: lanes, requests: 32, warmup_requests: 16,
             keep_alive: true, inputs: [
                 binary("/a", 256), binary("/b", 256),
-                bench.HttpInput { path: "/missing", status: 404, bytes: std.bytes.of_str("not found"), content_type: .Some("text/plain") }
+                deltick.HttpInput { path: "/missing", status: 404, bytes: std.bytes.of_str("not found"), content_type: .Some("text/plain") }
             ]
         })
     }
-    s.http("large", bench.Http {
+    s.http("large", deltick.Http {
         url: url.clone(), ready: "/health", concurrency: 8, requests: 16, keep_alive: true,
         inputs: [binary("/large", 2097152)]
     })
-    s.http("close", bench.Http {
+    s.http("close", deltick.Http {
         url: "${url}close", ready: "/health", body: "close", keep_alive: true, requests: 4
     })
-    s.http("fresh", bench.Http {
+    s.http("fresh", deltick.Http {
         url: "${url}health", ready: "/health", body: "ok", content_type: .Some("text/plain"), requests: 4
     })
-    s.http("wrongmime", bench.Http {
+    s.http("wrongmime", deltick.Http {
         url: url.clone(), ready: "/health", inputs: [binary("/wrongmime", 256)], requests: 2, keep_alive: true
     })
-    s.http("truncated", bench.Http {
+    s.http("truncated", deltick.Http {
         url: "${url}truncated", ready: "/health", body: "abc", requests: 2, keep_alive: true
     })
-    s.http("badchunk", bench.Http {
+    s.http("badchunk", deltick.Http {
         url: "${url}badchunk", ready: "/health", body: "Wiki", requests: 2, keep_alive: true
     })
-    s.http("warmfail", bench.Http {
+    s.http("warmfail", deltick.Http {
         url: "${url}health", ready: "/health", body: "bad", requests: 4, warmup_requests: 2, keep_alive: true
     })
 }
 
-priv fn define(mut s: bench.Suite) {
-    s.command("parity", bench.Command { program: "/bin/echo" })
+priv fn define(mut s: deltick.Suite) {
+    s.command("parity", deltick.Command { program: "/bin/echo" })
     s.describe("persistent", persistent)
-    s.command("fail/status", bench.Command {
+    s.command("fail/status", deltick.Command {
         program: "/bin/sh", args: ["-c", "exit 17"], stdout: .None, status: 17
     })
-    s.command("fail/output", bench.Command {
+    s.command("fail/output", deltick.Command {
         program: "/bin/echo", args: ["wrong"], stdout: .Some("right"), status: 0
     })
-    s.command("fail/hang", bench.Command {
+    s.command("fail/hang", deltick.Command {
         program: "/bin/sh",
         args: ["-c", "echo $$$$ > hang.pid; sleep 60 & echo $$! > hang-child.pid; wait"],
         stdout: .None, status: 0
     })
-    s.command("cancel/loop", bench.Command {
+    s.command("cancel/loop", deltick.Command {
         program: "/bin/sh",
         args: ["-c", "echo $$$$ > active.pid; exec sleep 15"],
         stdout: .None, status: 0
     })
-    s.http("http/external", bench.Http {
+    s.http("http/external", deltick.Http {
         url: "http://127.0.0.1:18081/ok", body: "ok", status: 200,
         server: [], ready: "/health", concurrency: 4, requests: 100
     })
-    s.http("http/wrong", bench.Http {
+    s.http("http/wrong", deltick.Http {
         url: "http://127.0.0.1:18081/ok", body: "wrong", status: 200,
         server: ["./out/web_server", "18081"], ready: "/health", concurrency: 4, requests: 100
     })
-    s.http("http/slow", bench.Http {
+    s.http("http/slow", deltick.Http {
         url: "http://127.0.0.1:18081/ok", body: "ok", status: 200,
         server: ["./out/web_server", "18081", "ok", "200", "2000"],
         ready: "/health", concurrency: 4, requests: 100
     })
-    s.http("http/occupied", bench.Http {
+    s.http("http/occupied", deltick.Http {
         url: "http://127.0.0.1:18081/ok", body: "ok", status: 200,
         server: ["./out/web_server", "18081"], ready: "/health", concurrency: 4, requests: 100
     })
     s.describe("math") { b =>
         b.each([32u64]) { c, size =>
-            c.fixture("sum", bench.Fixture<u64, Vec<u64>, u64> {
+            c.fixture("sum", deltick.Fixture<u64, Vec<u64>, u64> {
                 param: size + 1, batch: 128, setup: setup, validate: check, teardown: .Some(release)
             }) { values => sum(mut values) }
         }
@@ -124,7 +124,7 @@ priv fn define(mut s: bench.Suite) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, bench.UsageSys } {
-        bench.cli(define)
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, deltick.UsageSys } {
+        deltick.cli(define)
     }
 }

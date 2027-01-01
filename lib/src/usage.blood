@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 // 64-bit Darwin and Linux rusage: two timevals followed by fourteen longs.
 @repr(C)

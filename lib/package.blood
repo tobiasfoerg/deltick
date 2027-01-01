@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: MIT
 Package {
-    name: "bench"
+    name: "deltick"
+    version: "0.1.0"
     ffi: Ffi { symbols: ["getrusage", "proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "geteuid", "sysctlbyname", "getloadavg", "getpagesize", "sched_getaffinity", "sched_setaffinity"] }
     src: "src"
 }

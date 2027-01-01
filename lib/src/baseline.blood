@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 // Keep saved data small and independent of the runtime report schema. In
 // particular, do not persist response bytes, raw command output or HTTP headers.
@@ -38,11 +38,11 @@ priv fn evidence(item: ResultSet, side: str) -> Vec<u64> {
 
 // Executable paths may change between builds. An override on an external HTTP
 // case selects a particular server and must match across saved measurements.
-priv fn baseline_context(r: Report) -> str {
+priv fn baseline_context(r: Report, tool: str) -> str {
     let authority = if !r.results.is_empty() && r.results[0].scope.starts_with("external") {
         r.base.clone()
     } else { "" }
-    let fields: Vec<str> = [r.tool.clone(), r.compiler.clone(), r.suite_fingerprint.clone(),
+    let fields: Vec<str> = [tool.clone(), r.compiler.clone(), r.suite_fingerprint.clone(),
         r.os.clone(), r.arch.clone(), "${r.cpus}", r.conditions.clone(), r.build.clone(),
         "${r.warmup}", "${r.repeats}", "${r.timeout_ms}", authority, r.machine.clone(),
         "${r.hardware_requested}", "${r.pin_cpu}", "${r.environment.available_cpus}",
@@ -57,13 +57,18 @@ priv fn snapshot(r: Report) -> Baseline {
         cases.push(SavedCase { id: item.id.clone(), kind: item.kind.clone(),
             operations: item.operations_per_sample, ns: evidence(item, "base") })
     }
-    Baseline { schema: "blood-bench.baseline.v1", context: baseline_context(r),
+    Baseline { schema: "deltick.baseline.v1", context: baseline_context(r, r.tool),
         revision: r.base_rev.clone(), started_unix_ns: r.started_unix_ns, cases }
 }
 
 priv fn compatible(saved: Baseline, r: Report) -> str {
-    if saved.schema != "blood-bench.baseline.v1" { return "unsupported baseline schema" }
-    if saved.context != baseline_context(r) { return "baseline mismatch: suite, host, target or measurement settings changed" }
+    // Only the producer name changed. Compare every other field verbatim.
+    let producer = match saved.schema {
+        "deltick.baseline.v1" => r.tool.clone(),
+        "blood-bench.baseline.v1" => LEGACY_TOOL,
+        _ => return "unsupported baseline schema",
+    }
+    if saved.context != baseline_context(r, producer) { return "baseline mismatch: suite, host, target or measurement settings changed" }
     if saved.cases.len() != r.results.len() || saved.cases.is_empty() { return "baseline case count mismatch" }
     for i in 0..r.results.len() {
         let a = saved.cases[i]

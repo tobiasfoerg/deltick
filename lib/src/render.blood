@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 // Markdown and JUnit renderers intentionally escape every string that comes
 // from a report. IDs, diagnostics and conditions are public report data, not
@@ -159,7 +159,7 @@ priv fn render_failed(r: Report) -> bool {
 }
 
 pub fn markdown(r: Report) -> str {
-    let out = "# blood-bench report\n\n"
+    let out = "# Deltick report\n\n"
     if render_failed(r) { out.push("**Result: FAIL**\n\n") }
     else { out.push("**Result: PASS**\n\n") }
 
@@ -369,7 +369,7 @@ pub fn junit(r: Report) -> str {
         let ns = render_total_ns(item)
         total_ns = render_add_sat(total_ns, ns)
         let time = render_seconds(ns)
-        cases.push("    <testcase classname=\"bench\" name=\"")
+        cases.push("    <testcase classname=\"deltick\" name=\"")
         cases.push(render_xml_attr(item.id))
         cases.push("\" time=\"")
         cases.push(time)
@@ -399,7 +399,7 @@ pub fn junit(r: Report) -> str {
         tests += 1u64
         errors += 1u64
         evidenced = true
-        cases.push("    <testcase classname=\"bench.run\" name=\"run\" time=\"0.000000000\">\n")
+        cases.push("    <testcase classname=\"deltick.run\" name=\"run\" time=\"0.000000000\">\n")
         cases.push("      <error type=\"run_error\" message=\"")
         cases.push(render_xml_attr(r.error))
         cases.push("\">")
@@ -414,7 +414,7 @@ pub fn junit(r: Report) -> str {
         tests += 1u64
         failures += 1u64
         evidenced = true
-        cases.push("    <testcase classname=\"bench.gate\" name=\"gate ${gate_index}\" time=\"0.000000000\">\n")
+        cases.push("    <testcase classname=\"deltick.gate\" name=\"gate ${gate_index}\" time=\"0.000000000\">\n")
         cases.push("      <failure type=\"gate\" message=\"")
         cases.push(render_xml_attr(message))
         cases.push("\">")
@@ -426,7 +426,7 @@ pub fn junit(r: Report) -> str {
     if !r.ok && !evidenced {
         tests += 1u64
         failures += 1u64
-        cases.push("    <testcase classname=\"bench.run\" name=\"report\" time=\"0.000000000\">\n")
+        cases.push("    <testcase classname=\"deltick.run\" name=\"report\" time=\"0.000000000\">\n")
         cases.push("      <failure type=\"status\" message=\"report marked failed\">report.ok is false\n</failure>\n")
         cases.push("    </testcase>\n")
     }
@@ -464,8 +464,8 @@ pub fn junit(r: Report) -> str {
 
     let total_time = render_seconds(total_ns)
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    xml.push("<testsuites name=\"blood-bench\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"0\" time=\"$total_time\">\n")
-    xml.push("  <testsuite name=\"blood-bench\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"0\" time=\"$total_time\" timestamp=\"")
+    xml.push("<testsuites name=\"deltick\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"0\" time=\"$total_time\">\n")
+    xml.push("  <testsuite name=\"deltick\" tests=\"${tests}\" failures=\"${failures}\" errors=\"${errors}\" skipped=\"0\" time=\"$total_time\" timestamp=\"")
     xml.push(render_xml_attr(started))
     xml.push("\">\n")
     xml.push(properties)

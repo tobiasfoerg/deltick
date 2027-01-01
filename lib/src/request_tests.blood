@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 priv fn request_text(bytes: std.bytes.Bytes) -> str {
     try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "<invalid utf-8>" }
@@ -7,7 +7,7 @@ priv fn request_text(bytes: std.bytes.Bytes) -> str {
 test "typed HTTP requests encode methods, safe headers and connection policy" {
     let get = encode_http_request(HttpInput { path: "/health", bytes: [] }, "localhost:8080", false)
     assert(request_text(get) ==
-        "GET /health HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: blood-bench/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+        "GET /health HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: deltick/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n")
     let post = encode_http_request(HttpInput {
         path: "/items?q=1", bytes: [], method: "POST",
         headers: [HttpHeader { name: "X-Trace", value: "abc" }, HttpHeader { name: "user-agent", value: "custom" }],

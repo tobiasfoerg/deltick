@@ -1,6 +1,6 @@
-namespace bench
+namespace deltick
 
-priv const USAGE: str = "Usage: blood-bench [OPTIONS]                       Execute the compiled suite\n       blood-bench check [OPTIONS]                 Validate and list cases\n       blood-bench compare --base A --head B [OPTIONS]\n       blood-bench render FILE --markdown|--junit\nOptions: --filter TEXT --base TARGET --head TARGET --warmup N --repeats N --timeout-ms N --base-rev ID --head-rev ID --build LABEL --help\nOutput: --json | --markdown | --junit\nEvidence: --save-baseline FILE | --baseline FILE, --max-regression-pct N, --budgets FILE\nExternal HTTP listener snapshots (macOS loopback): --base-pid PID --head-pid PID"
+priv const USAGE: str = "Usage: deltick [OPTIONS]                       Execute the compiled suite\n       deltick check [OPTIONS]                 Validate and list cases\n       deltick compare --base A --head B [OPTIONS]\n       deltick render FILE --markdown|--junit\nDeltick benchmarks commands, native functions and HTTP services.\nOptions: --filter TEXT --base TARGET --head TARGET --warmup N --repeats N --timeout-ms N --base-rev ID --head-rev ID --build LABEL --help\nOutput: --json | --markdown | --junit\nEvidence: --save-baseline FILE | --baseline FILE, --max-regression-pct N, --budgets FILE\nExternal HTTP listener snapshots (macOS loopback): --base-pid PID --head-pid PID"
 
 priv const MAX_BASELINE: u64 = 16777216
 
@@ -32,7 +32,7 @@ pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSy
     if verb == "render" {
         if args.len() != 3 || (args[2] != "--markdown" && args[2] != "--junit") { return reject(USAGE) }
         let .Some(report) = read_json<Report>(args[1], 134217728) else { return reject("invalid report JSON") }
-        if report.tool != "blood-bench/0.1.0" { return reject("unsupported report") }
+        if report.tool != TOOL && report.tool != LEGACY_TOOL { return reject("unsupported report") }
         return print_result(if args[2] == "--markdown" { markdown(report) } else { junit(report) }, 0)
     }
     if args.len() == 4 && args[0] == "__sample" {

@@ -2,5 +2,5 @@ Package {
     name: "probe"
     ffi: Ffi {}
     entry: "probe.main"
-    deps: [Dep { name: "bench", allow_ffi: true }]
+    deps: [Dep { name: "deltick", allow_ffi: true }]
 }

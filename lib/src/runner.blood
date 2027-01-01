@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 priv fn sample_case(c: Case, target: str, pid: u64, timeout_ms: u64, paired: bool, mut reference: Option<Vec<u8>>) -> Sample needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
     let argv = c.argv.clone()

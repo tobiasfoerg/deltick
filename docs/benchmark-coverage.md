@@ -13,7 +13,7 @@ The comparison below uses upstream documentation and the pinned compiler's API. 
 
 Blood 0.0.30 has a [pooled HTTP/1.1 reactor](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/h1/outbound_reactor.blood) and a separate [HTTP/2 socket API](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/http/h2/socket.blood). The former shares a pool and cannot guarantee lane-to-socket affinity. The latter requires a stream scheduler, per-stream clocks and distinct connection metrics. Neither is a transparent substitute for the measured lane model.
 
-Verified TLS would also need a provider such as [tls.awslc](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/tls/awslc/README.md), trust roots, hostname and time checks, provider-specific FFI grants and a native archive. On the existing manifests, `blood pkg add http --dry-run` and `blood pkg add tls.awslc --dry-run` both reported missing capabilities on consumers of `bench`. Adding these dependencies directly would change every consumer's permissions. This revision accepts plain HTTP only. There is no downgrade path or certificate bypass.
+Verified TLS would also need a provider such as [tls.awslc](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/tls/awslc/README.md), trust roots, hostname and time checks, provider-specific FFI grants and a native archive. Adding these dependencies directly would require new capabilities for every consumer of `deltick`. This revision accepts plain HTTP only. There is no downgrade path or certificate bypass.
 
 ## Interpreting evidence
 

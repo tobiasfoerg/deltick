@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 priv fn response_error(wire: [u8], want: HttpInput) -> str {
     let c = Conn { fd: -1, phase: PHASE_READING, buf: std.bytes.Bytes.new(), sent: 0, started_ns: 0 }

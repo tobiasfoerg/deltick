@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 /// A request or response header name/value pair.
 @derive(std.Hash)
@@ -172,7 +172,7 @@ pub fn encode_http_request(input: HttpInput, host_header: str, keep_alive: bool)
     b.push_str(" HTTP/1.1\r\nHost: ")
     b.push_str(host_header)
     b.push_str("\r\n")
-    if !has_agent { b.push_str("User-Agent: blood-bench/0.1\r\n") }
+    if !has_agent { b.push_str("User-Agent: deltick/0.1\r\n") }
     if !has_accept { b.push_str("Accept: */*\r\n") }
     b.push_str("Connection: ")
     b.push_str(if keep_alive { "keep-alive" } else { "close" })

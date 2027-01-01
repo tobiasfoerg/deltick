@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 test "one-sided ranks spend the error budget across cases and tails" {
     assert(bound_rank(4, 1).is_none())

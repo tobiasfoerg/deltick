@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 /// Where a child process ended, as data a benchmark sample can validate without
 /// turning a failing command into an uncaught error.
@@ -348,7 +348,7 @@ pub fn capture(argv: Vec<str>, timeout_ms: u64, mut output: str) -> Sample needs
 /// Starts a managed process directly (argv[0] is the program, no shell) in its own
 /// session/process group with null stdio. Returns its positive pid as the handle,
 /// or a non-positive value when argv/platform is invalid or spawning fails.
-/// Unix (macOS/Linux) only; package-private so bench's HTTP workload can manage it.
+/// Unix (macOS/Linux) only; package-private so Deltick's HTTP workload can manage it.
 priv fn start(argv: Vec<str>) -> i64 needs { std.sys.Host, std.sys.ProcSys } {
     let bad: str = ""
     if !validate_argv(argv, 1u64, mut bad) { return -1 }

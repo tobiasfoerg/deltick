@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 test "nearest-rank percentiles preserve raw latency order" {
     let values: [u64] = [40u64, 10u64, 30u64, 20u64]

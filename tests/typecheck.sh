@@ -4,7 +4,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 blood=${BLOOD:-$root/.git/toolchain/blood}
 if [ ! -x "$blood" ]; then blood=$(command -v blood); fi
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/blood-bench-types.XXXXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/deltick-types.XXXXXXXX")
 cleanup() {
     rm -rf "$tmp"
 }

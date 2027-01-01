@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 priv fn render_test_sample(ns: u64, operations: u64, error: str) -> Sample {
     let s = empty()
@@ -54,7 +54,7 @@ test "markdown renders metadata gates warnings and comparisons" {
     r.warnings.push("sparse tail")
 
     let md = markdown(r)
-    assert(md.starts_with("# blood-bench report"))
+    assert(md.starts_with("# Deltick report"))
     assert(md.contains("**Result: FAIL**"))
     assert(md.contains("| Base target | /opt/base |"))
     assert(md.contains("| Head target | /opt/head |"))
@@ -69,7 +69,7 @@ test "markdown renders metadata gates warnings and comparisons" {
     let xml = junit(r)
     assert(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"))
     assert(xml.contains("tests=\"2\" failures=\"1\" errors=\"0\""))
-    assert(xml.contains("<testcase classname=\"bench\" name=\"math/sum/32\" time=\"0.000001000\">"))
+    assert(xml.contains("<testcase classname=\"deltick\" name=\"math/sum/32\" time=\"0.000001000\">"))
     assert(xml.contains("comparison_verdict: faster"))
     assert(xml.contains("comparison_ratio: 1.250000"))
     assert(xml.contains("<failure type=\"gate\" message=\"latency gate exceeded\">"))

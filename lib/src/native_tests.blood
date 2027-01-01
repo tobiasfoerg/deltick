@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 test "heap counters see owned result allocations in the measured loop" {
     let sample = measure(
@@ -222,7 +222,7 @@ priv fn lcg(seed: u64, rounds: u64) -> u64 {
     acc
 }
 
-priv fn checked_lcg(batch: u64) -> bench.Sample {
+priv fn checked_lcg(batch: u64) -> deltick.Sample {
     measure(
         17u64, batch,
         { c => c },

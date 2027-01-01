@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 priv fn has_warning(warnings: Vec<str>, needle: str) -> bool {
     for w in warnings {

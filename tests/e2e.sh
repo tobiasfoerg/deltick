@@ -8,10 +8,10 @@ abs_path() {
         *) printf '%s/%s\n' "$root" "$1" ;;
     esac
 }
-bench=$(abs_path "${BENCH:-./out/blood-bench}")
+bench=$(abs_path "${DELTICK:-${BENCH:-./out/deltick}}")
 probe=$(abs_path "${PROBE:-./out/probe}")
 web=$(abs_path "${WEB_SERVER:-./out/web_server}")
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/blood-bench-e2e.XXXXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/deltick-e2e.XXXXXXXX")
 server=
 other=
 runner=
@@ -59,7 +59,7 @@ for verb in check ''; do
 done
 
 expect 0 "$bench" --help
-grep -q '^Usage: blood-bench' "$tmp/report"
+grep -q '^Usage: deltick' "$tmp/report"
 for verb in run bench profile unknown; do
     expect 2 "$bench" "$verb" 2>"$tmp/err"
     test ! -s "$tmp/report"
@@ -168,14 +168,26 @@ jq -e --arg base "$tmp/echo-base" --arg head "$tmp/echo-head" '
 ' "$tmp/report"
 
 cp "$tmp/report" "$tmp/pair.json"
+jq -e '.tool | test("^deltick/[0-9]+\\.[0-9]+\\.[0-9]+$")' "$tmp/report"
+jq '.tool="blood-bench/0.1.0"' "$tmp/pair.json" >"$tmp/old-report.json"
+expect 0 "$bench" render "$tmp/old-report.json" --markdown
+grep -q '^# Deltick report' "$tmp/report"
+grep -q 'blood-bench/0.1.0' "$tmp/report"
 expect 0 "$bench" render "$tmp/pair.json" --markdown
 grep -q 'io/echo' "$tmp/report"
 expect 0 "$bench" render "$tmp/pair.json" --junit
+grep -q '<testsuite name="deltick"' "$tmp/report"
 grep -q '<testcase' "$tmp/report"
 expect 2 "$bench" --json --markdown 2>"$tmp/err"
 expect 2 "$bench" --max-regression-pct 5 2>"$tmp/err"
 expect 2 "$bench" compare --base x --head y --max-regression-pct 0.1 2>"$tmp/err"
 expect 0 "$bench" --filter echo --base "$tmp/echo-base" --repeats 12 --save-baseline "$tmp/base.json" --base-rev old --json
+jq -e '.schema == "deltick.baseline.v1" and (.context | fromjson | .[0] | startswith("deltick/"))' "$tmp/base.json"
+jq '.schema="blood-bench.baseline.v1" | .context |= (fromjson | .[0]="blood-bench/0.1.0" | tojson)' "$tmp/base.json" >"$tmp/old-base.json"
+expect 0 "$bench" --filter echo --repeats 12 --baseline "$tmp/old-base.json" --json
+jq -e '.ok and .baseline_rev == "old"' "$tmp/report"
+jq '.schema="blood-bench.baseline.v1"' "$tmp/base.json" >"$tmp/wrong-producer.json"
+expect 1 "$bench" --filter echo --repeats 12 --baseline "$tmp/wrong-producer.json" --json
 expect 0 "$bench" --filter echo --base "$tmp/echo-head" --repeats 12 --baseline "$tmp/base.json" --json
 jq -e '.ok and .baseline_rev == "old" and (.results[0].regression.method | contains("independent"))' "$tmp/report"
 printf '{not-json' >"$tmp/bad.json"

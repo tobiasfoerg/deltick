@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 test "calibration bounds the batch and uses the slower pilot of a pair" {
     let a = empty()

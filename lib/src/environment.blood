@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 // Host identity and run-condition metadata for reproducible baselines.
 // Baseline identity: os, os_version, kernel_version, arch, cpu_model,

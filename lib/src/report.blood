@@ -1,4 +1,7 @@
-namespace bench
+namespace deltick
+
+priv const TOOL: str = "deltick/0.1.0"
+priv const LEGACY_TOOL: str = "blood-bench/0.1.0"
 
 @derive(std.Json)
 pub struct Observation {
@@ -115,7 +118,7 @@ pub struct Report {
     pub baseline_unix_ns: Option<i64> = .None
     pub warnings: Vec<str> = []
     pub gate_errors: Vec<str> = []
-    pub tool: str = "blood-bench/0.1.0"
+    pub tool: str = TOOL
     pub compiler: str = "Blood 0.0.30"
     pub allocations: str = "native timed thread totals; null when unavailable"
     pub os: str

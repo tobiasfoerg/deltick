@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: MIT
 Package {
     name: "cli"
     ffi: Ffi {}
     entry: "cli.main"
     src: "examples/suite"
-    deps: [Dep { name: "bench", allow_ffi: true }]
+    deps: [Dep { name: "deltick", allow_ffi: true }]
 }

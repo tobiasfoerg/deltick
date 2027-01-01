@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 /// Maximum number of raw latency observations retained in a sample.
 /// Normal loads keep complete `latency_ns` / `ttfb_ns` vectors; larger loads

@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 priv fn test_pid_running(pid: i64) -> bool needs { std.sys.Host } {
     if pid <= 1i64 { return false }

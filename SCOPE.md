@@ -1,4 +1,4 @@
-# blood-bench
+# Deltick
 
 Original project scope for discussion. See [README.md](README.md) for what the current implementation supports.
 

@@ -5,7 +5,7 @@
 /// leaves a result for the harness to consume. Use the returned `Sample.ns` with
 /// `Sample.operations` for a per-operation estimate; run warmup samples and several batch sizes
 /// in the caller.
-namespace bench
+namespace deltick
 
 /// Measures `batch` operations of `op` and returns one aggregate `Sample`.
 ///

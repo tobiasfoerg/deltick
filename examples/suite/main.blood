@@ -38,13 +38,13 @@ priv fn teardown(_case: Input, _values: view Vec<u64>) {
     // Owned vectors are dropped automatically after this callback.
 }
 
-priv fn define(mut s: bench.Suite) {
+priv fn define(mut s: deltick.Suite) {
     s.target_batch_ns = 100000
     s.describe("io") { b =>
-        b.command("echo", bench.Command {
+        b.command("echo", deltick.Command {
             program: "/bin/echo", args: ["hello"], stdout: .Some("hello\n")
         })
-        b.http("http/ok", bench.Http {
+        b.http("http/ok", deltick.Http {
             server: ["./out/web_server", "18080"], url: "http://127.0.0.1:18080/ok",
             ready: "/health", body: "ok", concurrency: 4, requests: 100
         })
@@ -52,7 +52,7 @@ priv fn define(mut s: bench.Suite) {
     s.describe("math") { b =>
         b.bench("simple") { std.u64.black_box(42u64).isqrt() }
         b.each([32u64, 1024u64]) { c, size =>
-            let options = bench.Fixture<u64, Vec<u64>, u64> {
+            let options = deltick.Fixture<u64, Vec<u64>, u64> {
                 param: size, batch: 128, setup: range, validate: check_sum
             }
             c.fixture("sum", options) { values => sum(mut values) }
@@ -64,7 +64,7 @@ priv fn define(mut s: bench.Suite) {
         }
         b.describe("vectors") { group =>
             group.each_named([Input { size: 32, fill: 7 }], size_label) { c, input =>
-                c.fixture("copy", bench.Fixture<Input, Vec<u64>, Vec<u64>> {
+                c.fixture("copy", deltick.Fixture<Input, Vec<u64>, Vec<u64>> {
                     param: input, batch: 128, setup: filled,
                     validate: check_copy, teardown: .Some(teardown)
                 }) { values => copy_values(mut values) }
@@ -74,7 +74,7 @@ priv fn define(mut s: bench.Suite) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, bench.UsageSys } {
-        bench.cli(define)
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, deltick.UsageSys } {
+        deltick.cli(define)
     }
 }

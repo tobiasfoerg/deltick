@@ -1,4 +1,4 @@
-namespace bench
+namespace deltick
 
 @derive(Copy)
 priv enum Framing { Headers, Fixed, UntilClose, Size, Data, Separator, Trailers, Done }
