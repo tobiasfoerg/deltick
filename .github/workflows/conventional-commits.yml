@@ -22,13 +22,14 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
+          version: "1.12.0"
           node-version: "24"
-          package-manager-cache: false
-      - name: Install pnpm and commit tooling
+          run-install: false
+          cache: false
+      - name: Install commit tooling
         run: |
-          npm install --global pnpm@10.34.7
           test "$(pnpm --version)" = 10.34.7
           pnpm install --frozen-lockfile --ignore-scripts
       - name: Verify pull request commits
