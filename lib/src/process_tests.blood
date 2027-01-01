@@ -51,6 +51,32 @@ priv fn test_wait_not_alive(pid: i64) -> bool needs { std.sys.Host, std.sys.Proc
     !alive(pid)
 }
 
+test "exact text stdout rejects malformed UTF-8 instead of lossy matching" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let replacement = std.text.from_utf8_slice([239u8, 191u8, 189u8]) ?? ""
+        let malformed = command(
+            ["/bin/sh", "-c", "printf '\\377secret'"],
+            0u64, .Some(replacement), 2000u64,
+        )
+        assert(!malformed.error.is_empty() && malformed.errors == 1u64)
+        assert(malformed.error.contains("malformed UTF-8"))
+        assert(!malformed.error.contains("secret"))
+
+        let raw_allowed = command(
+            ["/bin/sh", "-c", "printf '\\377'"],
+            0u64, .None, 2000u64,
+        )
+        assert(raw_allowed.error.is_empty() && raw_allowed.errors == 0u64)
+
+        let valid_utf8 = std.text.from_utf8_slice([195u8, 169u8]) ?? ""
+        let exact = command(
+            ["/bin/sh", "-c", "printf '\\303\\251'"],
+            0u64, .Some(valid_utf8), 2000u64,
+        )
+        assert(exact.error.is_empty() && exact.errors == 0u64)
+    }
+}
+
 test "command validates exit status and exact stdout without leaking output in errors" {
     provide { std.sys.Host, std.sys.ProcSys } {
         let ok = command(["/bin/sh", "-c", "printf ok"], 0u64, .Some("ok"), 2000u64)

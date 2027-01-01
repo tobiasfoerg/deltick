@@ -1,0 +1,73 @@
+namespace bench
+
+test "paired command compares exact raw binary stdout without disclosing output" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let reference: Option<Vec<u8>> = .None
+        let first = paired_command(
+            ["/bin/sh", "-c", "printf '\\377\\000secret'"],
+            0u64, .None, 2000u64, mut reference,
+        )
+        assert(first.error.is_empty() && first.errors == 0u64)
+        assert(first.operations == 1u64 && first.ns > 0u64)
+        let stored = false
+        if reference is Option.Some { value: bytes } {
+            stored = bytes.len() == 8u64 && bytes[0] == 255u8 && bytes[1] == 0u8 && bytes[2] == 115u8
+        }
+        assert(stored)
+
+        let same = paired_command(
+            ["/bin/sh", "-c", "printf '\\377\\000secret'"],
+            0u64, .None, 2000u64, mut reference,
+        )
+        assert(same.error.is_empty() && same.errors == 0u64 && same.operations == 1u64)
+
+        let different = paired_command(
+            ["/bin/sh", "-c", "printf '\\376\\000secret'"],
+            0u64, .None, 2000u64, mut reference,
+        )
+        assert(!different.error.is_empty() && different.errors == 1u64)
+        assert(different.operations == 1u64)
+        assert(different.error.contains("paired stdout mismatch"))
+        assert(!different.error.contains("secret"))
+
+        let fresh: Option<Vec<u8>> = .None
+        let other_pair = paired_command(
+            ["/bin/sh", "-c", "printf '\\376\\000secret'"],
+            0u64, .None, 2000u64, mut fresh,
+        )
+        assert(other_pair.error.is_empty() && other_pair.errors == 0u64)
+    }
+}
+
+test "paired command runs each command once and leaves reference untouched on invalid status" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bench-pair-runs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(std.r#test.TempDir.path(dir), "runs")
+        let reference: Option<Vec<u8>> = .None
+        let first = paired_command(
+            ["/bin/sh", "-c", "printf x >> '${log}'; printf '\\377'"],
+            0u64, .None, 2000u64, mut reference,
+        )
+        let second = paired_command(
+            ["/bin/sh", "-c", "printf x >> '${log}'; printf '\\377'"],
+            0u64, .None, 2000u64, mut reference,
+        )
+        assert(first.error.is_empty() && first.errors == 0u64 && first.operations == 1u64)
+        assert(second.error.is_empty() && second.errors == 0u64 && second.operations == 1u64)
+        assert(std.sys.Fs.read_text(log)? == "xx")
+
+        let untouched: Option<Vec<u8>> = .None
+        let invalid = paired_command(
+            ["/bin/sh", "-c", "printf should-not-run"],
+            256u64, .None, 2000u64, mut untouched,
+        )
+        assert(!invalid.error.is_empty() && invalid.ns == 0u64 && invalid.operations == 1u64)
+        assert(untouched.is_none())
+
+        let timed_ref: Option<Vec<u8>> = .None
+        let timed = paired_command(["/bin/sleep", "20"], 0u64, .None, 100u64, mut timed_ref)
+        assert(timed.error.contains("timed out") && timed.errors == 1u64)
+        assert(timed_ref.is_none())
+    }
+}

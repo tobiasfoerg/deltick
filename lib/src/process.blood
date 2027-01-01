@@ -3,7 +3,8 @@ namespace bench
 /// Where a child process ended, as data a benchmark sample can validate without
 /// turning a failing command into an uncaught error.
 priv struct ExecResult {
-    stdout: str
+    stdout: Vec<u8>
+    captured: bool
     ns: u64
     error: str
     exited: bool
@@ -31,6 +32,7 @@ priv enum GroupState {
 }
 
 priv const MAX_TIMEOUT_MS: u64 = 3600000
+priv const MAX_STDOUT_BYTES: u64 = 16777216
 priv const STOP_WAIT_NS: u64 = 2000000000
 priv const GROUP_WAIT_NS: u64 = 1000000000
 priv const POLL_SLEEP_NS: i64 = 10000000
@@ -149,7 +151,7 @@ priv fn collect(mut child: std.sys.IoChild, pid: i64, deadline: u64, mut bytes: 
             },
             .Ok(n) => if n == 0 { break },
         }
-        if bytes.len() > 16777216 { return "stdout exceeds 16 MiB" }
+        if bytes.len() > MAX_STDOUT_BYTES { return "stdout exceeds 16 MiB" }
     }
     loop {
         if std.perf.now_ns() >= deadline { return "timed out" }
@@ -165,7 +167,7 @@ priv fn collect(mut child: std.sys.IoChild, pid: i64, deadline: u64, mut bytes: 
 /// including pipe draining with timeout_ms, and cleans up the owned process group.
 priv fn run_bounded(argv: Vec<str>, timeout_ms: u64) -> ExecResult needs { std.sys.Host, std.sys.ProcSys } {
     let r: ExecResult = ExecResult {
-        stdout: "", ns: 0, error: "", exited: false, exit_code: -1, signal: 0,
+        stdout: [], captured: false, ns: 0, error: "", exited: false, exit_code: -1, signal: 0,
     }
     let bad: str = ""
     if !validate_argv(argv, timeout_ms, mut bad) {
@@ -222,7 +224,8 @@ priv fn run_bounded(argv: Vec<str>, timeout_ms: u64) -> ExecResult needs { std.s
                         }
                     },
                 }
-                r.stdout = std.text.from_utf8_lossy(bytes.view_of())
+                r.stdout = std.bytes.Bytes.into_vec(move bytes)
+                r.captured = true
             }
             if !wait_group_gone(child_pid, GROUP_WAIT_NS) {
                 r.error = add_note(r.error, "owned process group ${child_pid} survived cleanup")
@@ -232,8 +235,19 @@ priv fn run_bounded(argv: Vec<str>, timeout_ms: u64) -> ExecResult needs { std.s
     }
 }
 
-priv fn validate_status_and_output(move r: ExecResult, expected_status: u64, expected_stdout: Option<str>) -> str {
-    let err: str = r.error
+priv fn same_stdout(got: [u8], want: [u8]) -> bool {
+    if got.len() != want.len() || got.len() > MAX_STDOUT_BYTES { return false }
+    std.bytes.eq(got, want)
+}
+
+priv fn matches_text(got: [u8], want: str) -> bool {
+    if got.len() != want.len() { return false }
+    let expected = std.bytes.of_str(want)
+    same_stdout(got, expected.view_of())
+}
+
+priv fn validate_status_and_output(r: ExecResult, expected_status: u64, expected_stdout: Option<str>) -> str {
+    let err: str = r.error.clone()
     if r.exited {
         if r.signal > 0i64 {
             err = add_note(err, "terminated by signal ${r.signal}")
@@ -241,17 +255,34 @@ priv fn validate_status_and_output(move r: ExecResult, expected_status: u64, exp
             err = add_note(err, "exit status ${r.exit_code} (expected ${expected_status})")
         }
         if expected_stdout is Option.Some { value: want } {
-            if r.stdout != want {
-                err = add_note(
-                    err,
-                    "stdout mismatch (expected ${want.len()} bytes, got ${r.stdout.len()} bytes)",
-                )
+            if !matches_text(r.stdout.view_of(), want) {
+                if !std.bytes.is_valid_utf8(r.stdout.view_of()) {
+                    err = add_note(
+                        err,
+                        "stdout mismatch (malformed UTF-8; expected ${want.len()} bytes, got ${r.stdout.len()} bytes)",
+                    )
+                } else {
+                    err = add_note(
+                        err,
+                        "stdout mismatch (expected ${want.len()} bytes, got ${r.stdout.len()} bytes)",
+                    )
+                }
             }
         }
     } else if err.is_empty() {
         err = add_note(err, "process did not exit normally")
     }
     err
+}
+
+priv fn paired_stdout_error(got: [u8], mut reference: Option<Vec<u8>>) -> str {
+    if reference is Option.None {
+        reference = Option.Some { value: got.to_vec() }
+        return ""
+    }
+    let .Some(want) = reference else { return "" }
+    if same_stdout(got, want.view_of()) { return "" }
+    "paired stdout mismatch (expected ${want.len()} bytes, got ${got.len()} bytes)"
 }
 
 /// Runs one command directly (argv[0] is the program) with a bounded wall timeout,
@@ -270,7 +301,30 @@ pub fn command(argv: Vec<str>, status: u64, stdout: Option<str>, timeout_ms: u64
     s.ns = r.ns
     s.cpu_us = r.cpu_us
     s.peak_bytes = r.peak_bytes
-    s.error = validate_status_and_output(move r, status, stdout)
+    s.error = validate_status_and_output(r, status, stdout)
+    s.errors = if s.error.is_empty() { 0 } else { 1 }
+    s
+}
+
+/// Like command, but also requires byte-for-byte stdout parity with the first
+/// completed sample of a pair stored in `reference`. Each call runs the command once.
+priv fn paired_command(argv: Vec<str>, status: u64, stdout: Option<str>, timeout_ms: u64, mut reference: Option<Vec<u8>>) -> Sample needs { std.sys.Host, std.sys.ProcSys } {
+    let s = empty()
+    s.operations = 1
+    if status > 255u64 {
+        s.error = "invalid expected status"
+        s.errors = 1
+        return s
+    }
+    let r = run_bounded(argv, timeout_ms)
+    s.ns = r.ns
+    s.cpu_us = r.cpu_us
+    s.peak_bytes = r.peak_bytes
+    s.error = validate_status_and_output(r, status, stdout)
+    if r.captured {
+        let parity = paired_stdout_error(r.stdout.view_of(), mut reference)
+        if !parity.is_empty() { s.error = add_note(s.error, parity) }
+    }
     s.errors = if s.error.is_empty() { 0 } else { 1 }
     s
 }
@@ -285,8 +339,8 @@ pub fn capture(argv: Vec<str>, timeout_ms: u64, mut output: str) -> Sample needs
     s.ns = r.ns
     s.cpu_us = r.cpu_us
     s.peak_bytes = r.peak_bytes
-    output = r.stdout.clone()
-    s.error = validate_status_and_output(move r, 0u64, Option.None)
+    output = std.text.from_utf8_lossy(r.stdout.view_of())
+    s.error = validate_status_and_output(r, 0u64, Option.None)
     s.errors = if s.error.is_empty() { 0 } else { 1 }
     s
 }
