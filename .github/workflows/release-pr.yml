@@ -1,0 +1,54 @@
+name: Deltick release PR
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+concurrency: deltick-release-pr
+
+jobs:
+  propose:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      vars.DELTICK_RELEASE_PRS == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare release files
+        run: sh releases/deltick.sh stage "$RUNNER_TEMP/proposal"
+      - name: Propose once, preserving any open review
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          dir=$RUNNER_TEMP/proposal
+          [ -d "$dir" ] || exit 0
+          open=$(gh pr list --base main --state open --limit 1000 --json headRefName,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository == false) | .headRefName | select(startswith("release/deltick/"))')
+          if [ -n "$open" ]; then
+            echo 'Review or close the existing release PR first.'
+            exit 0
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          tag=$(sed -n '1s/^## //p' "$dir/CHANGELOG.md")
+          for path in lib/package.blood lib/src/report.blood CHANGELOG.md; do
+            cp "$dir/$path" "$path"
+            git add -- "$path"
+          done
+          title="chore(release): $tag"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
+          branch="release/deltick/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git -c credential.helper='!gh auth git-credential' push origin "HEAD:refs/heads/$branch"
+          gh pr create --head "$branch" --base main --title "$title" \
+            --body "Review the changelog and versions. Require Deltick checks. Close and regenerate if main advances. Merge records $tag only. Publication requires a separate dispatch and approval."
