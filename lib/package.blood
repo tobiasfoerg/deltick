@@ -1,5 +1,5 @@
 Package {
     name: "bench"
-    ffi: Ffi { symbols: ["getrusage"] }
+    ffi: Ffi { symbols: ["getrusage", "proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "geteuid"] }
     src: "src"
 }

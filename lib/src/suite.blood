@@ -72,6 +72,8 @@ pub struct Suite {
 pub struct Targets {
     pub base: str = ""
     pub head: Option<str> = .None
+    pub base_pid: u64 = 0
+    pub head_pid: u64 = 0
     pub base_rev: str = ""
     pub head_rev: str = ""
     pub build: str = ""
@@ -207,6 +209,9 @@ priv fn endpoint(c: Case, target: str) -> str {
 }
 
 priv fn case_error(c: Case, targets: Targets) -> str {
+    if (targets.base_pid != 0 || targets.head_pid != 0) && (c.kind != "http" || !c.argv.is_empty()) {
+        return "listener PIDs require external HTTP cases"
+    }
     if c.id.trim().is_empty() || c.id.contains("\n") || c.id.contains("\r") || c.id.contains("\0") {
         return "invalid case ID"
     }
@@ -238,6 +243,10 @@ priv fn case_error(c: Case, targets: Targets) -> str {
 
 pub fn validate(s: Suite, targets: Targets) -> str {
     if !s.error.is_empty() { return s.error.clone() }
+    if targets.head.is_none() && targets.head_pid != 0 { return "--head-pid requires --head" }
+    for pid in [targets.base_pid, targets.head_pid] {
+        if pid == 1 || pid > 2147483647 { return "invalid listener PID" }
+    }
     if targets.head.is_none() && !targets.head_rev.is_empty() { return "--head-rev requires --head" }
     if s.entries.is_empty() { return "no matching benchmarks" }
     if s.timeout_ms == 0 || s.timeout_ms > 3600000 { return "timeout_ms must be 1..3600000" }

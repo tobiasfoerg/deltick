@@ -1,0 +1,487 @@
+namespace web_server
+
+// Dedicated persistent HTTP/1.1 fixture. Launch with any argument equal to
+// "persistent" or "--persistent" and an optional port (default 18090), for
+// example: ./web_server --persistent 18090
+//
+// Contract (all responses omit Date/Server and are deterministic):
+//   /health     200 text/plain, Content-Length 2, body "ok", keep-alive
+//   /a          200 application/octet-stream, Content-Length 256,
+//               body bytes 0x00..0xFF in order, keep-alive
+//   /b          200 application/octet-stream, Transfer-Encoding chunked,
+//               body bytes 0x00..0xFF in order (4x64-byte chunks), keep-alive
+//   /large      200 application/octet-stream, Transfer-Encoding chunked,
+//               body 2 MiB = 128 x 16384-byte chunks, each chunk bytes
+//               0x00..0xFF repeated 64 times, keep-alive
+//   /close      200 text/plain, Content-Length 5, body "close",
+//               Connection: close, then closes the connection
+//   /truncated  200 declares Content-Length 10 and Connection: close, sends
+//               only "abc", then closes (malformed/truncated body)
+//   /badchunk   200 Transfer-Encoding: chunked, Connection: close, sends
+//               "4\r\nWiki\r\nzz\r\n", then closes (invalid chunk size)
+//   /wrongmime  200 Content-Type: text/plain, Content-Length 256, body bytes
+//               0x00..0xFF in order, keep-alive (same body as /a)
+// Unknown paths return 404 text/plain body "not found" and stay persistent.
+// A request with Connection: close is honored on every endpoint. All normal
+// endpoints answer any number of sequential or pipelined GET requests per
+// connection. Multiple connections (8+ concurrent) are served via nonblocking
+// sockets in a single-threaded poll loop.
+
+priv const MAX_HEADER_BYTES: u64 = 65_536u64
+priv const READ_STEP: u64 = 16_384u64
+priv const CHUNK_BYTES: u64 = 16_384u64
+priv const LARGE_CHUNKS: u64 = 128u64
+
+priv struct Conn {
+    fd: Option<std.os.Fd>
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    out_pos: u64
+    close_after: bool
+    read_eof: bool
+}
+
+priv fn find_head_end(view: [u8]) -> i64 {
+    let n: u64 = view.len()
+    if n < 4u64 { return -1i64 }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn parse_request(head: str) -> Option<(str, bool)> {
+    let lines = head.lines()
+    if lines.len() == 0u64 { return Option.None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 3u64 { return Option.None }
+    if parts[0] != "GET" { return Option.None }
+    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" { return Option.None }
+    let raw = parts[1].clone()
+    if !raw.starts_with("/") { return Option.None }
+    let q: u64 = raw.find("?") ?? raw.len()
+    let path = raw[0u64..q].clone()
+    let close_req = false
+    let keep_alive = false
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if low.starts_with("connection:") && low.len() >= 11u64 {
+            let val = low[11u64..low.len()].trim()
+            if val.contains("close") { close_req = true }
+            if val.contains("keep-alive") { keep_alive = true }
+        }
+        i += 1u64
+    }
+    if parts[2] == "HTTP/1.0" && !keep_alive { close_req = true }
+    Option.Some((path, close_req))
+}
+
+priv fn build_response(mut out: std.bytes.Bytes, path: str, req_close: bool, pattern: [u8], chunk: [u8]) -> bool {
+    let conn: str = if req_close { "close" } else { "keep-alive" }
+    if path == "/health" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: ")
+        out.push_str(conn)
+        out.push_str("\r\n\r\nok")
+        return req_close
+    }
+    if path == "/a" || path == "/wrongmime" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+        if path == "/a" {
+            out.push_str("application/octet-stream")
+        } else {
+            out.push_str("text/plain")
+        }
+        out.push_str("\r\nContent-Length: 256\r\nConnection: ")
+        out.push_str(conn)
+        out.push_str("\r\n\r\n")
+        out.push_bytes(pattern)
+        return req_close
+    }
+    if path == "/b" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: ")
+        out.push_str(conn)
+        out.push_str("\r\n\r\n")
+        let k: u64 = 0u64
+        while k < 4u64 {
+            out.push_str("40\r\n")
+            out.push_bytes(pattern[k * 64u64..k * 64u64 + 64u64])
+            out.push_str("\r\n")
+            k += 1u64
+        }
+        out.push_str("0\r\n\r\n")
+        return req_close
+    }
+    if path == "/large" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: ")
+        out.push_str(conn)
+        out.push_str("\r\n\r\n")
+        let k: u64 = 0u64
+        while k < LARGE_CHUNKS {
+            out.push_str("4000\r\n")
+            out.push_bytes(chunk)
+            out.push_str("\r\n")
+            k += 1u64
+        }
+        out.push_str("0\r\n\r\n")
+        return req_close
+    }
+    if path == "/close" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nclose")
+        return true
+    }
+    if path == "/truncated" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc")
+        return true
+    }
+    if path == "/badchunk" {
+        out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nWiki\r\nzz\r\n")
+        return true
+    }
+    out.push_str("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: ")
+    out.push_str(conn)
+    out.push_str("\r\n\r\nnot found")
+    return req_close
+}
+
+priv fn find_slot(conns: Vec<Conn>) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].fd.is_none() { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn reset_slot(mut conns: Vec<Conn>, i: u64) {
+    conns[i].input.clear()
+    conns[i].output.clear()
+    conns[i].out_pos = 0u64
+    conns[i].close_after = false
+    conns[i].read_eof = false
+}
+
+priv fn install_slot(mut conns: Vec<Conn>, i: u64, move fd: std.os.Fd) needs { std.sys.Net } {
+    let old = std.mem.replace(mut conns[i].fd, Option.Some(move fd))
+    match old {
+        .Some(other) => std.sys.Net.close_quiet(move other),
+        .None => {},
+    }
+    reset_slot(mut conns, i)
+}
+
+priv fn append_slot(mut conns: Vec<Conn>, move fd: std.os.Fd) {
+    conns.push_linear(Conn {
+        fd: Option.Some(move fd),
+        input: std.bytes.Bytes.new(),
+        output: std.bytes.Bytes.new(),
+        out_pos: 0u64,
+        close_after: false,
+        read_eof: false,
+    })
+}
+
+priv fn close_slot(mut p: std.sys.Poller, mut conns: Vec<Conn>, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.take(mut conns[i].fd)
+    match old {
+        .Some(fd) => {
+            match try std.sys.Poll.deregister_fd(mut p, fd.borrow()) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => {},
+    }
+    reset_slot(mut conns, i)
+}
+
+priv fn update_interest(mut p: std.sys.Poller, mut conns: Vec<Conn>, i: u64) -> bool needs { std.sys.Poll } {
+    let want_write = conns[i].out_pos < conns[i].output.len()
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if conns[i].fd is .Some(fd) {
+        let changed = try std.sys.Poll.modify_fd(mut p, fd.borrow(), std.sys.Token { raw: i + 1u64 }, interest)
+        return changed.is_ok()
+    }
+    false
+}
+
+priv fn flush_conn(mut p: std.sys.Poller, mut conns: Vec<Conn>, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if conns[i].fd.is_none() { return true }
+    let blocked = false
+    let dead = false
+    while conns[i].out_pos < conns[i].output.len() {
+        let sent: u64 = if conns[i].fd is .Some(fd) {
+            let r = try std.sys.Net.send_from(fd, conns[i].output, conns[i].out_pos)
+            match r {
+                .Ok(n) => n,
+                .Err(e) => {
+                    match e.kind {
+                        .WouldBlock => {
+                            blocked = true
+                            0u64
+                        },
+                        _ => {
+                            dead = true
+                            0u64
+                        },
+                    }
+                },
+            }
+        } else {
+            0u64
+        }
+        if dead { return true }
+        if blocked { break }
+        if sent == 0u64 { return true }
+        conns[i].out_pos += sent
+    }
+    if conns[i].output.len() > 0u64 && conns[i].out_pos >= conns[i].output.len() {
+        conns[i].output.clear()
+        conns[i].out_pos = 0u64
+    }
+    if !update_interest(mut p, mut conns, i) {
+        return true
+    }
+    false
+}
+
+priv fn close_all(move conns: Vec<Conn>) needs { std.sys.Net } {
+    conns.drain_with() { move c =>
+        let Conn { fd, .. } = move c
+        match fd {
+            .Some(f) => std.sys.Net.close_quiet(move f),
+            .None => {},
+        }
+    }
+}
+
+priv fn pump_conn(mut p: std.sys.Poller, mut conns: Vec<Conn>, i: u64, readable: bool, writable: bool, pattern: [u8], chunk: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    if conns[i].fd.is_none() { return }
+    let dead = false
+    if readable {
+        let reading = true
+        while reading {
+            if conns[i].fd is .Some(fd) {
+                let r = try std.sys.Net.recv_upto(fd, mut conns[i].input, READ_STEP)
+                match r {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            conns[i].read_eof = true
+                            reading = false
+                        } else if conns[i].input.len() > MAX_HEADER_BYTES {
+                            dead = true
+                            reading = false
+                        }
+                    },
+                    .Err(e) => {
+                        match e.kind {
+                            .WouldBlock => { reading = false },
+                            _ => {
+                                dead = true
+                                reading = false
+                            },
+                        }
+                    },
+                }
+            } else {
+                reading = false
+            }
+        }
+    }
+    if dead {
+        close_slot(mut p, mut conns, i)
+        return
+    }
+    if writable || conns[i].output.len() > 0u64 {
+        if flush_conn(mut p, mut conns, i) {
+            close_slot(mut p, mut conns, i)
+            return
+        }
+    }
+    if conns[i].output.len() == 0u64 && !conns[i].close_after {
+        let more = true
+        while more {
+            let head_end = find_head_end(conns[i].input.view_of())
+            if head_end < 0i64 {
+                more = false
+            } else {
+                let end: u64 = head_end.to_u64()
+                let head_res = try conns[i].input.to_str_range(0u64, end)
+                let head: str = match head_res {
+                    .Ok(s) => s,
+                    .Err(_) => "",
+                }
+                conns[i].input.consume(end + 4u64)
+                let parsed = parse_request(head)
+                match parsed {
+                    .Some(pair) => {
+                        let (path, req_close) = pair
+                        let route_close = build_response(mut conns[i].output, path, req_close, pattern, chunk)
+                        if route_close { conns[i].close_after = true }
+                        if flush_conn(mut p, mut conns, i) {
+                            close_slot(mut p, mut conns, i)
+                            return
+                        }
+                        if conns[i].output.len() > 0u64 || conns[i].close_after {
+                            more = false
+                        }
+                    },
+                    .None => {
+                        conns[i].output.push_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        conns[i].close_after = true
+                        let _ = flush_conn(mut p, mut conns, i)
+                        more = false
+                    },
+                }
+            }
+        }
+    }
+    if conns[i].read_eof && conns[i].output.len() == 0u64 && !conns[i].close_after {
+        conns[i].close_after = true
+    }
+    if conns[i].close_after && conns[i].output.len() == 0u64 {
+        close_slot(mut p, mut conns, i)
+    }
+}
+
+priv fn persistent_port(args: Vec<str>) -> u64 {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg != "persistent" && arg != "--persistent" {
+            let maybe = std.num.parse_u64(arg) ?? 0u64
+            if maybe > 0u64 && maybe <= 65535u64 { return maybe }
+        }
+        i += 1u64
+    }
+    18090u64
+}
+
+pub fn persistent_requested(args: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "persistent" || args[i] == "--persistent" { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn persistent_run(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let port: u64 = persistent_port(args)
+    let addr = try { std.sys.SocketAddr.parse_ip("127.0.0.1", port.to_u16())? } catch { std.Malformed { .. } => {
+        std.sys.Stdio.eprintln("web_server: invalid persistent fixture port")
+        return 2u8
+    } }
+    let listener = try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })
+    let lst = match listener {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("web_server: cannot listen on 127.0.0.1:${port}")
+            return 2u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move lst)
+    let nb = try std.sys.Net.set_nonblocking(lst, true)
+    if nb.is_err() {
+        std.sys.Stdio.eprintln("web_server: cannot configure persistent listener")
+        return 2u8
+    }
+    let opened = try std.sys.Poll.open()
+    let p: std.sys.Poller = match opened {
+        .Ok(po) => po,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("web_server: cannot create poller")
+            return 2u8
+        },
+    }
+    let reg = try std.sys.Poll.register_fd(mut p, lst.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))
+    if reg.is_err() {
+        match try std.sys.Poll.close(mut p) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sys.Stdio.eprintln("web_server: cannot register persistent listener")
+        return 2u8
+    }
+
+    let pattern: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let bi: u64 = 0u64
+    while bi < 256u64 {
+        pattern.push((bi & 255u64).to_u8())
+        bi += 1u64
+    }
+    let chunk: Vec<u8> = Vec.with_capacity<u8>(CHUNK_BYTES)
+    let cj: u64 = 0u64
+    while cj < 64u64 {
+        chunk.push_bytes(pattern.view_of())
+        cj += 1u64
+    }
+
+    let conns: Vec<Conn> = Vec.new_linear<Conn>()
+    defer close_all(move conns)
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let running = true
+    while running {
+        let w = try std.sys.Poll.wait(mut p, mut events, .None)
+        let n: u64 = match w {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { continue }
+        for e in events {
+            let tok = e.token.raw
+            if tok == 0u64 {
+                let accepting = true
+                while accepting {
+                    let acc = try std.sys.Net.accept(lst)
+                    match acc {
+                        .Ok(fd) => {
+                            let nbr = try std.sys.Net.set_nonblocking(fd, true)
+                            if nbr.is_err() {
+                                std.sys.Net.close_quiet(move fd)
+                            } else {
+                                let slot = find_slot(conns)
+                                let idx: u64 = match slot {
+                                    .Some(found) => {
+                                        install_slot(mut conns, found, move fd)
+                                        found
+                                    },
+                                    .None => {
+                                        let fresh = conns.len()
+                                        append_slot(mut conns, move fd)
+                                        fresh
+                                    },
+                                }
+                                let registered = if conns[idx].fd is .Some(cfd) {
+                                    let rr = try std.sys.Poll.register_fd(mut p, cfd.borrow(), std.sys.Token { raw: idx + 1u64 }, std.sys.Interest.of(.Readable))
+                                    rr.is_ok()
+                                } else {
+                                    false
+                                }
+                                if !registered {
+                                    close_slot(mut p, mut conns, idx)
+                                }
+                            }
+                        },
+                        .Err(_) => accepting = false,
+                    }
+                }
+            } else {
+                let idx: u64 = tok - 1u64
+                if idx < conns.len() && conns[idx].fd.is_some() {
+                    pump_conn(mut p, mut conns, idx, e.readable || e.hangup || e.error, e.writable || e.error, pattern.view_of(), chunk.view_of())
+                }
+            }
+        }
+    }
+    0u8
+}

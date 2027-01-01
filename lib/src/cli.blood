@@ -1,6 +1,6 @@
 namespace bench
 
-priv const USAGE: str = "Usage: blood-bench [OPTIONS]                       Execute the compiled suite\n       blood-bench check [OPTIONS]                 Validate and list cases\n       blood-bench compare --base A --head B [OPTIONS]\nOptions: --filter TEXT --base TARGET --head TARGET --warmup N --repeats N --timeout-ms N --base-rev ID --head-rev ID --build LABEL --json --help"
+priv const USAGE: str = "Usage: blood-bench [OPTIONS]                       Execute the compiled suite\n       blood-bench check [OPTIONS]                 Validate and list cases\n       blood-bench compare --base A --head B [OPTIONS]\nOptions: --filter TEXT --base TARGET --head TARGET --warmup N --repeats N --timeout-ms N --base-rev ID --head-rev ID --build LABEL --json --help\nExternal HTTP listener snapshots (macOS loopback): --base-pid PID --head-pid PID"
 
 priv fn reject(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(message)
@@ -49,6 +49,11 @@ pub fn cli(define: (mut Suite) -> ()) -> u8 needs { std.sys.Host, std.sys.ProcSy
                 "--filter" => select_cases(mut suite, value),
                 "--base" => targets.base = value,
                 "--head" => targets.head = .Some(value),
+                "--base-pid" | "--head-pid" => {
+                    let pid = std.num.parse_u64(value) ?? 0
+                    if pid <= 1 || pid > 2147483647 { return reject("invalid listener PID") }
+                    if flag == "--base-pid" { targets.base_pid = pid } else { targets.head_pid = pid }
+                },
                 "--base-rev" => targets.base_rev = value,
                 "--head-rev" => targets.head_rev = value,
                 "--build" => targets.build = value,

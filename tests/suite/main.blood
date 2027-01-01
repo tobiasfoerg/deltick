@@ -20,7 +20,54 @@ priv fn release(_size: u64, _values: view Vec<u64>) {
     // Owned vectors drop automatically after teardown.
 }
 
+priv fn binary(path: str, size: u64) -> bench.HttpInput {
+    let pattern: Vec<u8> = []
+    for i in 0..256 { pattern.push(i.to_u8()) }
+    let data = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..(size / 256) { data.push_bytes(pattern) }
+    bench.HttpInput {
+        path: path.clone(), bytes: std.bytes.Bytes.into_vec(move data),
+        content_type: .Some("application/octet-stream")
+    }
+}
+
+priv fn persistent(mut s: bench.Suite) {
+    let url = "http://127.0.0.1:18081/"
+    for lanes in [1u64, 8u64] {
+        s.http("reuse/$lanes", bench.Http {
+            url: url.clone(), ready: "/health", concurrency: lanes, requests: 32, warmup_requests: 16,
+            keep_alive: true, inputs: [
+                binary("/a", 256), binary("/b", 256),
+                bench.HttpInput { path: "/missing", status: 404, bytes: std.bytes.of_str("not found"), content_type: .Some("text/plain") }
+            ]
+        })
+    }
+    s.http("large", bench.Http {
+        url: url.clone(), ready: "/health", concurrency: 8, requests: 16, keep_alive: true,
+        inputs: [binary("/large", 2097152)]
+    })
+    s.http("close", bench.Http {
+        url: "${url}close", ready: "/health", body: "close", keep_alive: true, requests: 4
+    })
+    s.http("fresh", bench.Http {
+        url: "${url}health", ready: "/health", body: "ok", content_type: .Some("text/plain"), requests: 4
+    })
+    s.http("wrongmime", bench.Http {
+        url: url.clone(), ready: "/health", inputs: [binary("/wrongmime", 256)], requests: 2, keep_alive: true
+    })
+    s.http("truncated", bench.Http {
+        url: "${url}truncated", ready: "/health", body: "abc", requests: 2, keep_alive: true
+    })
+    s.http("badchunk", bench.Http {
+        url: "${url}badchunk", ready: "/health", body: "Wiki", requests: 2, keep_alive: true
+    })
+    s.http("warmfail", bench.Http {
+        url: "${url}health", ready: "/health", body: "bad", requests: 4, warmup_requests: 2, keep_alive: true
+    })
+}
+
 priv fn define(mut s: bench.Suite) {
+    s.describe("persistent", persistent)
     s.command("fail/status", bench.Command {
         program: "/bin/sh", args: ["-c", "exit 17"], stdout: .None, status: 17
     })

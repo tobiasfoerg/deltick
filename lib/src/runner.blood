@@ -1,6 +1,6 @@
 namespace bench
 
-priv fn sample_case(c: Case, target: str, timeout_ms: u64) -> Sample needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
+priv fn sample_case(c: Case, target: str, pid: u64, timeout_ms: u64) -> Sample needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, UsageSys } {
     let argv = c.argv.clone()
     if !argv.is_empty() && !target.is_empty() { argv[0] = target.clone() }
     if c.kind == "command" {
@@ -20,7 +20,7 @@ priv fn sample_case(c: Case, target: str, timeout_ms: u64) -> Sample needs { std
         body: c.body.clone(), status: c.status, concurrency: c.concurrency,
         requests: c.requests, server: move argv
     }
-    http_inputs(w, c.inputs, timeout_ms)
+    http_inputs(w, c.inputs, timeout_ms, pid)
 }
 
 /// Use the slower side's elapsed time to limit work. Both sides must measure
@@ -74,8 +74,8 @@ pub fn run(suite: Suite, targets: Targets) -> Report needs { std.sys.Host, std.s
                 let head = paired && (if slot == 0 { first } else { second }) == 1
                 let side = if head { "head" } else { "base" }
                 let s = if !report.error.is_empty() { empty() }
-                    else if head { sample_case(c, candidate, suite.timeout_ms) }
-                    else { sample_case(c, targets.base, suite.timeout_ms) }
+                    else if head { sample_case(c, candidate, targets.head_pid, suite.timeout_ms) }
+                    else { sample_case(c, targets.base, targets.base_pid, suite.timeout_ms) }
                 if (std.sys.Signals.try_recv(watcher) ?? .Some(.Term)).is_some() {
                     report.error = "cancelled"
                     report.ok = false

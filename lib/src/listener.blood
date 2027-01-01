@@ -1,0 +1,110 @@
+namespace bench
+
+/// Read-only snapshots of an explicitly named loopback listener. It may be
+/// a proxy. Never attribute its usage to the backend or to the process tree.
+@derive(std.Json, Copy)
+pub struct ListenerUsage {
+    pub pid: u64
+    pub cpu_us: u64
+    pub rss_before_bytes: u64
+    pub rss_after_bytes: u64
+}
+
+// Darwin sys/resource.h, rusage_info_v0 (96 bytes).
+@repr(C)
+priv struct DarwinUsage {
+    uuid: [u64; 2]
+    user_ns: u64
+    system_ns: u64
+    counters: [u64; 4]
+    resident: u64
+    footprint: u64
+    started: u64
+    exited: u64
+}
+
+priv struct ListenerMark {
+    usage: DarwinUsage
+    generation: u64
+}
+
+// Darwin 64-bit sys/proc_info.h, socket_fdinfo. Require the exact ABI size,
+// AF_INET, SOCKINFO_TCP, LISTEN, no SO_REUSEPORT and an exact 127.0.0.1 bind.
+priv fn listener_generation(info: [u8], port: u16) -> Option<u64> {
+    if info.len() != 792 || std.bytes.load_u32_le(info, 184) != 2 ||
+        (std.bytes.load_u32_le(info, 188) & 512) != 0 ||
+        std.bytes.load_u32_le(info, 256) != 2 || std.bytes.load_u32_le(info, 344) != 1 ||
+        std.bytes.load_u32_le(info, 324) != 0x0100007f ||
+        info[268].to_u64() * 256 + info[269].to_u64() != port.to_u64() { return .None }
+    let generation = std.bytes.load_u64_le(info, 272)
+    if generation == 0 { .None } else { .Some(generation) }
+}
+
+priv fn listener_mark(id: u64, addr: std.sys.SocketAddr) -> Option<ListenerMark> needs { UsageSys, std.sys.Process } {
+    if id <= 1 || id > 2147483647 || !std.os.macos() || id == std.sys.Process.pid().to_u64() { return .None }
+    let .V4 { port, .. } = addr else { return .None }
+    if addr != std.sys.SocketAddr.localhost(port) { return .None }
+    let pid = id.to_i32()
+    // PROC_PIDT_SHORTBSDINFO: same effective user only.
+    let short = std.bytes.Bytes.zeroed(64)
+    let bsd = short.slice_mut(0, 64)
+    if UsageSys.info(pid, 13, 0, mut bsd, 64) != 64 { return .None }
+    if std.bytes.load_u32_le(short.view_of(), 36) != UsageSys.uid() { return .None }
+    // PROC_PIDLISTFDS. Bound inspection to 512 descriptors and fail closed
+    // when the process has more. No enumeration of other processes.
+    let fds = std.bytes.Bytes.zeroed(4096)
+    let list = fds.slice_mut(0, 4096)
+    let n = UsageSys.info(pid, 1, 0, mut list, 4096)
+    if n <= 0 || n >= 4096 || n % 8 != 0 { return .None }
+    let info = std.bytes.Bytes.zeroed(792)
+    for i in 0..(n.to_u64() / 8) {
+        if std.bytes.load_u32_le(fds.view_of(), i * 8 + 4) != 2 { continue }
+        let fd = std.bytes.load_u32_le(fds.view_of(), i * 8).to_i32()
+        let socket = info.slice_mut(0, 792)
+        if UsageSys.socket_info(pid, fd, 3, mut socket, 792) != 792 { continue }
+        let .Some(generation) = listener_generation(info.view_of(), port) else { continue }
+        let usage = DarwinUsage {
+            uuid: [0u64; 2], user_ns: 0, system_ns: 0, counters: [0u64; 4],
+            resident: 0, footprint: 0, started: 0, exited: 0
+        }
+        if UsageSys.usage(pid, 0, mut usage) != 0 || usage.started == 0 || usage.exited != 0 { return .None }
+        return .Some(ListenerMark { usage, generation })
+    }
+    .None
+}
+
+priv fn listener_delta(pid: u64, before: ListenerMark, after: ListenerMark) -> Option<ListenerUsage> {
+    let a = before.usage.clone()
+    let b = after.usage.clone()
+    if a.started != b.started || a.uuid != b.uuid || before.generation != after.generation ||
+        b.user_ns < a.user_ns || b.system_ns < a.system_ns { return .None }
+    let cpu = (b.user_ns - a.user_ns) + (b.system_ns - a.system_ns)
+    .Some(ListenerUsage {
+        pid, cpu_us: cpu / 1000, rss_before_bytes: a.resident, rss_after_bytes: b.resident
+    })
+}
+
+test "listener attribution requires stable process and socket identity" {
+    let first = ListenerMark {
+        generation: 1, usage: DarwinUsage {
+            uuid: [1u64; 2], user_ns: 1500, system_ns: 100, counters: [0u64; 4],
+            resident: 100, footprint: 200, started: 50, exited: 0
+        }
+    }
+    let last = first.clone()
+    last.usage.user_ns += 2000
+    last.usage.resident = 90
+    let .Some(delta) = listener_delta(42, first, last) else { assert(false); return }
+    assert(delta.cpu_us == 2 && delta.rss_before_bytes == 100 && delta.rss_after_bytes == 90)
+    last.generation += 1
+    assert(listener_delta(42, first, last).is_none())
+    last = first.clone()
+    last.usage.started += 1
+    assert(listener_delta(42, first, last).is_none())
+    last = first.clone()
+    last.usage.uuid[0] = 0
+    assert(listener_delta(42, first, last).is_none())
+    last = first.clone()
+    last.usage.user_ns = 0
+    assert(listener_delta(42, first, last).is_none())
+}

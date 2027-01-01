@@ -8,6 +8,14 @@ priv struct Usage {
 
 pub extern service UsageSys {
     fn read(who: i32, mut usage: Usage) -> i32 = "getrusage"
+    @target(os: "macos")
+    priv fn uid() -> u32 = "geteuid"
+    @target(os: "macos")
+    priv fn info(pid: i32, flavor: i32, arg: u64, @ptr mut data: [u8], size: i32) -> i32 = "proc_pidinfo"
+    @target(os: "macos")
+    priv fn socket_info(pid: i32, fd: i32, flavor: i32, @ptr mut data: [u8], size: i32) -> i32 = "proc_pidfdinfo"
+    @target(os: "macos")
+    priv fn usage(pid: i32, flavor: i32, mut data: DarwinUsage) -> i32 = "proc_pid_rusage"
 }
 
 priv fn client_cpu_us() -> i64 needs { UsageSys } {

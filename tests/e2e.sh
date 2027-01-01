@@ -330,5 +330,54 @@ kill "$server" 2>/dev/null || :
 wait "$server" 2>/dev/null || :
 server=
 
+# Both comparison sides must reuse their own warmed sockets and validate the
+# rotating binary/text inputs. No warmup time or latency enters the load.
+"$web" --persistent 18081 >"$tmp/persistent.log" 2>&1 &
+server=$!
+"$web" --persistent 18082 >"$tmp/persistent-other.log" 2>&1 &
+other=$!
+expect 0 probe_run compare --filter persistent/reuse --base 127.0.0.1:18081 --head 127.0.0.1:18082 \
+    --base-pid "$server" --head-pid "$other" --warmup 0 --repeats 2 --json
+jq -e '.ok and (.results | length) == 2 and all(.results[];
+    .keep_alive and .warmup_requests == 16 and (.observations | length) == 4 and
+    all(.observations[]; .included and .sample.operations == 32 and
+        .sample.connections == 0 and .sample.reused_requests == 32 and (.sample.latency_ns | length) == 32))' "$tmp/report"
+if [ "$(uname -s)" = Darwin ]; then
+    jq -e --argjson base "$server" --argjson head "$other" '
+      all(.results[].observations[]; .sample.cpu_us == -1 and .sample.peak_bytes == -1 and
+        .sample.listener.pid == (if .side == "base" then $base else $head end) and
+        .sample.listener.cpu_us >= 0 and .sample.listener.rss_before_bytes > 0 and
+        .sample.listener.rss_after_bytes > 0)' "$tmp/report"
+fi
+# A known process listening on a different port must never get the attribution.
+expect 0 probe_run --filter persistent/fresh --base-pid "$other" --warmup 0 --repeats 1 --json
+jq -e '.ok and .results[0].observations[0].sample.listener == null' "$tmp/report"
+expect 2 "$bench" check --filter io/http --base-pid "$server" 2>"$tmp/err"
+grep -q 'require external HTTP' "$tmp/err"
+expect 0 probe_run --filter persistent/large --warmup 0 --repeats 1 --timeout-ms 15000 --json
+jq -e '.ok and (.results[0].observations[0].sample |
+    .operations == 16 and .connections == 8 and .reused_requests == 8)' "$tmp/report"
+for id in close fresh; do
+    expect 0 probe_run --filter "persistent/$id" --warmup 0 --repeats 1 --json
+    jq -e '.ok and (.results[0].observations[0].sample |
+        .operations == 4 and .connections == 4 and .reused_requests == 0)' "$tmp/report"
+done
+for id in wrongmime truncated badchunk warmfail; do
+    case $id in
+        wrongmime) msg=Content-Type ;;
+        truncated) msg=incomplete ;;
+        badchunk) msg='chunk size' ;;
+        warmfail) msg='warmup failed' ;;
+    esac
+    expect 1 probe_run --filter "persistent/$id" --warmup 0 --repeats 1 --json
+    jq -e --arg msg "$msg" '(.ok | not) and .results[0].excluded_rounds == 1 and
+        (.results[0].observations[0].sample | .operations == 0 and (.error | contains($msg)))' "$tmp/report"
+done
+kill "$server" "$other"
+wait "$server" 2>/dev/null || :
+wait "$other" 2>/dev/null || :
+server=
+other=
+
 # The fixture must reject a callback returning the wrong type at compile time.
 sh "$root/tests/typecheck.sh"

@@ -119,7 +119,8 @@ s.describe("io") { b =>
     })
     b.http("http/ok", bench.Http {
         server: ["./out/web_server", "18080"], url: "http://127.0.0.1:18080/ok",
-        ready: "/health", body: "ok", concurrency: 4, requests: 100
+        ready: "/health", body: "ok", content_type: .Some("text/plain"),
+        concurrency: 4, requests: 100
     })
 }
 ```
@@ -128,7 +129,31 @@ Commands pass arguments directly to the OS. Exit `status` defaults to 0. Omit `s
 
 The example runs a local fixture on `127.0.0.1:18080`. Change both the port argument and URL if needed. With `server`, the runner checks the local address is available, launches a foreground server, waits for readiness, runs the load and stops its own process group. The bind check and child liveness checks reduce accidental attribution; they cannot prove who owns a socket if another process races startup. Omit `server` for an existing service. External services are never stopped.
 
-The client uses HTTP/1.1 GET with a fresh connection per request. Use `localhost` or a numeric IP. No DNS, TLS, redirects, compression or keep-alive. The readiness path defaults to `/` and must return 200–399. Managed `startup_ns` measures launch to readiness. The timeout covers readiness and load together. Each load request must match both `status` and the exact UTF-8 `body`. Responses are limited to 16 MiB including headers (64 KiB header limit). Use dedicated endpoints and small responses.
+The client uses HTTP/1.1 GET against `localhost` or a numeric IP. No DNS, TLS, redirect following or decompression. The readiness path defaults to `/` and must return 200–399. Readiness uses a separate connection. Managed `startup_ns` measures launch to readiness. The timeout covers readiness, warmup requests and load together. Text cases check `status` (default 200) and the UTF-8 bytes of `body` (default empty). Set `content_type: .Some("text/plain")` to require exactly that header value, including any parameters, after trimming surrounding whitespace. Missing or duplicate expected headers fail.
+
+### Binary and rotating requests
+
+Use `inputs` for arbitrary bytes or multiple paths on the same origin. Each input supplies its own status, bytes and optional Content-Type. Omit top-level expectations in this form. Paths replace the URL path and may include a query. `--base` and `--head` replace only the origin's authority.
+
+```blood
+s.http("files", bench.Http {
+    url: "http://127.0.0.1:8080/", ready: "/health",
+    concurrency: 2, requests: 100, keep_alive: true, warmup_requests: 16,
+    inputs: [
+        bench.HttpInput {
+            path: "/raw", bytes: [0u8, 255u8],
+            content_type: .Some("application/octet-stream")
+        },
+        bench.HttpInput { path: "/missing", status: 404, bytes: [] }
+    ]
+})
+```
+
+Lane `l` issues logical requests `l`, `l + concurrency`, … below `requests`. Request `i` uses `inputs[i % inputs.len()]`, independent of completion order. One input per lane pins a path and answer to each lane. One lane cycles through every input. Both sides start with the same schedule. Prepare expected bytes during registration, outside the load; the report fingerprints the inputs and omits the payloads.
+
+`warmup_requests` (0–100000, default 0) runs a separate validated schedule **before each load**, including whole warmup rounds. A failed warmup invalidates the sample. Measured indices restart at zero, with fresh counters and latencies. Use `--warmup 0` for only the per-load warmup. `keep_alive` defaults to false. When enabled each lane retains its own HTTP/1.1 socket across requests and the warmup boundary, never across samples or targets. No pipelining or automatic retries. A `Connection: close` token, HTTP/1.0, EOF framing, hangup or failed validation prevents reuse. An unexpected disconnect can fail the next request.
+
+`sample.connections` and `sample.reused_requests` count measured attempts on fresh and retained connections respectively. A warmed load can open zero new connections. The client compares received bytes incrementally, including across chunk boundaries, and verifies the final length. Validation is timed; latencies measure completion of the full response. They do not measure first-byte latency. Limits: 16 MiB per body, 64 KiB initial headers, 1 MiB chunk framing, 32-byte hexadecimal size lines, 64 MiB total input paths and bytes per case. Plain chunked, Content-Length and close-delimited responses are supported. Avoid informational responses, chunk extensions and protocol upgrades.
 
 `concurrency` sets 1–128 simultaneous connections (default 1). `requests` defaults to 100 and must be at least concurrency and at most 100000. The client counts only validated responses toward `correct_per_second`. Any error invalidates the sample. Unissued requests at timeout count as errors. Raw latencies include issued failures and span connection setup through validation. Per-sample p50, p95 and p99 use nearest rank. Fewer than 100 observations give little evidence for p99.
 
@@ -143,10 +168,11 @@ Reports include OS, architecture, CPU count, timestamp, tool/compiler versions, 
 ## Resource and lifecycle limits
 
 - `cpu_us` is user plus system CPU in microseconds. `peak_bytes` is peak resident memory. Commands, native workers and managed servers use `wait4` for the direct child over its lifetime, including startup and teardown. The OS may include children it waited for. This is not a process-tree total. External server metrics are unavailable.
+- For an external service, `--base-pid PID` and optionally `--head-pid PID` request separate read-only **listener** metrics. Use only a known, dedicated same-user listener bound to `127.0.0.1` on macOS. `sample.listener` is null by default, on unsupported platforms or when attribution fails. The runner checks the named process's listening socket and identity on both sides of the measured load. It never signals or reaps that process. The listener may be a proxy. `listener.cpu_us` is the process CPU delta between snapshots, including unrelated activity. `rss_before_bytes` and `rss_after_bytes` are resident sizes at those instants, not a peak. These measurements exclude child processes. External `sample.cpu_us` and `sample.peak_bytes` stay at `-1`.
 - HTTP `client_cpu_us` is process CPU consumed during load. `client_peak_bytes` is the runner's lifetime high-water mark, including prior samples. `client_cpu_busy` flags CPU time at least 90% of load wall time; check whether the single-threaded client is limiting throughput. Run the library in a dedicated process.
 - Native `heap_allocs`, `heap_bytes` and `buffer_copies` use `std.perf.Span` counters for the timed thread and whole batch. They count cumulative Blood allocations, allocated bytes and buffer copies. `null` means unavailable. CPU and RSS use `-1` for unavailable measurements. Warmups cannot preserve worker-local state across processes. The CLI does not collect live heap profiles, call stacks or assembly.
 - The runner monitors INT, TERM and HUP between samples. Cancellation waits for the current sample to finish or time out, then stops scheduling. Owned process groups are forcibly cleaned up. A process that creates a new session or leaves the group can escape. An uncatchable kill or a harness crash can interrupt cleanup. Use foreground servers and isolated test data.
-- Target: 64-bit macOS and Linux. Verified on Apple Silicon macOS; Linux remains unverified. The library uses Blood's standard POSIX services and a `getrusage` binding for the 64-bit Darwin/Linux ABI. No Windows support.
+- Target: 64-bit macOS and Linux. Verified on Apple Silicon macOS; Linux remains unverified. The library uses Blood's standard POSIX services, a `getrusage` binding for the 64-bit Darwin/Linux ABI and Darwin `libproc` for optional listener snapshots. No Windows support.
 
 ## Verification
 

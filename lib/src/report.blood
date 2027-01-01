@@ -199,6 +199,9 @@ pub fn summary(report: Report) -> str {
             if row.correct_per_second is .Some(rate) {
                 text.push("  ${row.side}: ${std.text.fmt_f64_fixed(rate, 1)} correct/s errors=${s.errors}")
                 text.push(" connections=${s.connections} reused=${s.reused_requests}")
+                if s.listener is .Some(info) {
+                    text.push(" listener PID ${info.pid} CPU ${info.cpu_us} us RSS ${info.rss_before_bytes}->${info.rss_after_bytes} bytes")
+                }
                 if s.startup_ns > 0 { text.push(" startup=${s.startup_ns} ns") }
                 if row.p50_ns is .Some(p) {
                     text.push(" p50/95/99 ns: $p/${row.p95_ns ?? 0}/${row.p99_ns ?? 0}")

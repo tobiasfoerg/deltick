@@ -62,6 +62,7 @@ priv struct Outcome {
     connections: u64 = 0
     reused: u64 = 0
     cpu_us: i64 = -1
+    listener: Option<ListenerUsage> = .None
 }
 
 priv fn valid_mime(value: Option<str>) -> bool {
@@ -375,7 +376,7 @@ priv fn begin_attempt(mut p: std.sys.Poller, mut c: Conn, idx: u64, target: Targ
     }
 }
 
-priv fn drive(target: Target, inputs: Vec<HttpInput>, keep_alive: bool, warmup: u64, requests: u64, concurrency: u64, deadline_ns: u64) -> Outcome needs { std.sys.Host, std.os.Libc, UsageSys } {
+priv fn drive(target: Target, inputs: Vec<HttpInput>, keep_alive: bool, warmup: u64, requests: u64, concurrency: u64, deadline_ns: u64, pid: u64) -> Outcome needs { std.sys.Host, std.os.Libc, UsageSys } {
     let reqs: Vec<std.bytes.Bytes> = []
     for input in inputs { reqs.push(build_request(input.path, target.host_header, keep_alive)) }
     let conns: Vec<Conn> = []
@@ -394,9 +395,15 @@ priv fn drive(target: Target, inputs: Vec<HttpInput>, keep_alive: bool, warmup: 
             }
         }
     }
+    let mark = listener_mark(pid, target.addr)
     let before = client_cpu_us()
     let load = load_round(target, inputs, reqs, keep_alive, mut conns, requests, deadline_ns)
     let after = client_cpu_us()
+    if mark is .Some(first) {
+        if listener_mark(pid, target.addr) is .Some(last) {
+            load.listener = listener_delta(pid, first, last)
+        }
+    }
     if before >= 0 && after >= before { load.cpu_us = after - before }
     for c in mut conns { disconnect(mut c) }
     load
@@ -553,10 +560,10 @@ priv fn set_client_metrics(mut sample: Sample) {
 }
 
 pub fn http(w: Web, timeout_ms: u64) -> Sample needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, UsageSys } {
-    http_inputs(w, w.inputs, timeout_ms)
+    http_inputs(w, w.inputs, timeout_ms, 0)
 }
 
-priv fn http_inputs(w: Web, inputs: Vec<HttpInput>, timeout_ms: u64) -> Sample needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, UsageSys } {
+priv fn http_inputs(w: Web, inputs: Vec<HttpInput>, timeout_ms: u64, pid: u64) -> Sample needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, UsageSys } {
     let sample = empty()
     let wall0 = std.sys.Clock.now()
     let budget_ns: u64 = if timeout_ms > 86_400_000u64 { 86_400_000_000_000u64 } else { timeout_ms * 1_000_000u64 }
@@ -615,7 +622,7 @@ priv fn http_inputs(w: Web, inputs: Vec<HttpInput>, timeout_ms: u64) -> Sample n
         let now = std.sys.Clock.now()
         if now >= deadline { break }
         if managed && !alive(mut_pid) { break }
-        let probe = drive(target, probe_inputs, false, 0, 1, 1, deadline)
+        let probe = drive(target, probe_inputs, false, 0, 1, 1, deadline, 0)
         if probe.operations > 0u64 {
             ready = true
             break
@@ -649,13 +656,14 @@ priv fn http_inputs(w: Web, inputs: Vec<HttpInput>, timeout_ms: u64) -> Sample n
         let single: Vec<HttpInput> = [HttpInput {
             path: target.path.clone(), status: w.status, bytes: std.bytes.of_str(w.body), content_type: w.content_type.clone()
         }]
-        drive(target, single, w.keep_alive, w.warmup_requests, w.requests, w.concurrency, deadline)
+        drive(target, single, w.keep_alive, w.warmup_requests, w.requests, w.concurrency, deadline, pid)
     } else {
-        drive(target, inputs, w.keep_alive, w.warmup_requests, w.requests, w.concurrency, deadline)
+        drive(target, inputs, w.keep_alive, w.warmup_requests, w.requests, w.concurrency, deadline, pid)
     }
     sample.client_cpu_us = load.cpu_us
     sample.connections = load.connections
     sample.reused_requests = load.reused
+    sample.listener = load.listener
     sample.ns = load.ns
     sample.operations = load.operations
     sample.errors = load.errors
