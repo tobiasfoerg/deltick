@@ -1,2 +1,4 @@
 /out/
 /.blood/
+/.vite-hooks/_/
+/node_modules/

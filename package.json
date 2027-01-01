@@ -1,0 +1,32 @@
+{
+  "name": "deltick",
+  "private": true,
+  "scripts": {
+    "prepare": "vp config --no-agent",
+    "fmt": "vp fmt",
+    "fmt:check": "vp fmt --check",
+    "lint": "vp lint",
+    "test": "vp test run",
+    "test:commits": "sh tests/commits.sh"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
+    "vite-plus": "1.12.0"
+  },
+  "commitlint": {
+    "defaultIgnores": false,
+    "extends": [
+      "@commitlint/config-conventional"
+    ],
+    "rules": {
+      "body-max-line-length": [
+        0
+      ],
+      "footer-max-line-length": [
+        0
+      ]
+    }
+  },
+  "packageManager": "pnpm@10.34.7"
+}
