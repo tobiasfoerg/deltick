@@ -17,4 +17,4 @@ Verified TLS would also need a provider such as [tls.awslc](https://github.com/a
 
 ## Interpreting evidence
 
-The [CLI examples and measurement policy](../README.md#save-evidence-and-generate-ci-reports) describe both saved and paired comparisons. Keep benchmark conditions stable and use a separate reference for different hardware or transport settings. macOS verification covers the unavailable-counter and rejected-affinity paths. Live Linux PMU and CPU placement still require verification on a Linux host.
+The [CLI examples and measurement policy](reports.md#save-evidence-and-generate-ci-reports) describe both saved and paired comparisons. Keep benchmark conditions stable and use a separate reference for different hardware or transport settings. macOS verification covers the unavailable-counter and rejected-affinity paths. Live Linux PMU and CPU placement still require verification on a Linux host.
