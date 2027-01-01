@@ -1,0 +1,281 @@
+namespace bench.native_tests
+
+test "heap counters see owned result allocations in the measured loop" {
+    let sample = bench.measure(
+        128u64, 8u64,
+        { n => n },
+        { n => Vec.filled<u64>(n, 1u64) },
+        { n, _f, values => if values.len() == n { "" } else { "wrong length" } },
+        { _c, _f => () },
+    )
+    assert(sample.error.is_empty())
+    assert((sample.heap_allocs ?? 0) >= 8)
+    assert((sample.heap_bytes ?? 0) >= 8 * 128 * 8)
+}
+
+/// Compile-tested mirror of the documentation example.
+test "basic measure reports a checked aggregate sample" {
+    let s = bench.measure(
+        3u64, 64u64,
+        { c => c },
+        { f => f * 2u64 + 1u64 },
+        { _c, f, r => if r == f * 2u64 + 1u64 { "" } else { "wrong value" } },
+        { _c, _f => () },
+    )
+    assert s.error == ""
+    assert s.errors == 0u64
+    assert s.operations == 64u64
+    assert s.ns > 0u64
+    assert s.latency_ns.len() == 0u64
+    assert s.startup_ns == 0u64
+    assert s.cpu_us == -1
+    assert s.peak_bytes == -1
+    assert s.client_cpu_us == -1
+    assert s.client_peak_bytes == -1
+}
+
+test "zero batch is rejected before any callback runs" {
+    let setups: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    let ops: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    let checks: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    let teardowns: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    let s = bench.measure(
+        7u64, 0u64,
+        { c => setups.push(c); c },
+        { f => ops.push(f); f },
+        { _c, _f, _r => checks.push(1u64); "" },
+        { _c, f => teardowns.push(f.to_owned()) },
+    )
+    assert s.error == "batch must be at least 1"
+    assert s.errors == 0u64
+    assert s.operations == 0u64
+    assert s.ns == 0u64
+    assert setups.len() == 0u64
+    assert ops.len() == 0u64
+    assert checks.len() == 0u64
+    assert teardowns.len() == 0u64
+}
+
+struct Probe {
+    setups: std.cell.Cell<u64>,
+    ops: std.cell.Cell<u64>,
+    checks: std.cell.Cell<u64>,
+    teardowns: std.cell.Cell<u64>,
+    bad_order: std.cell.Cell<u64>,
+}
+
+priv fn new_probe() -> Probe {
+    Probe {
+        setups: std.cell.Cell.new<u64>(0u64),
+        ops: std.cell.Cell.new<u64>(0u64),
+        checks: std.cell.Cell.new<u64>(0u64),
+        teardowns: std.cell.Cell.new<u64>(0u64),
+        bad_order: std.cell.Cell.new<u64>(0u64),
+    }
+}
+
+test "phase order and callback counts" {
+    let probe = new_probe()
+    let batch: u64 = 8u64
+    let s = bench.measure(
+        probe, batch,
+        { c: Probe => if c.ops.get() != 0u64 || c.checks.get() != 0u64 || c.teardowns.get() != 0u64 { c.bad_order.set(1u64) }; c.setups.set(c.setups.get() + 1u64); c.setups.get() },
+        { mut _f: u64 => if probe.setups.get() != batch || probe.checks.get() != 0u64 || probe.teardowns.get() != 0u64 { probe.bad_order.set(1u64) }; probe.ops.set(probe.ops.get() + 1u64); probe.ops.get() },
+        { c: Probe, f, r => if c.ops.get() != batch || c.teardowns.get() != 0u64 || r != f { c.bad_order.set(1u64) }; c.checks.set(c.checks.get() + 1u64); "" },
+        { c: Probe, _f => if c.checks.get() != batch { c.bad_order.set(1u64) }; c.teardowns.set(c.teardowns.get() + 1u64) },
+    )
+    assert s.error == ""
+    assert s.errors == 0u64
+    assert s.operations == batch
+    assert probe.setups.get() == batch
+    assert probe.ops.get() == batch
+    assert probe.checks.get() == batch
+    assert probe.teardowns.get() == batch
+    assert probe.bad_order.get() == 0u64
+}
+
+struct TimedCase {
+    setup_ns: std.cell.Cell<u64>,
+    validate_ns: std.cell.Cell<u64>,
+    teardown_ns: std.cell.Cell<u64>,
+}
+
+priv fn spin(ns: u64) -> u64 {
+    let start: u64 = std.perf.now_ns()
+    let until: u64 = start + ns
+    while std.perf.now_ns() < until {}
+    std.perf.now_ns() - start
+}
+
+test "setup validation and teardown stay outside timed ns" {
+    let c = TimedCase {
+        setup_ns: std.cell.Cell.new<u64>(0u64),
+        validate_ns: std.cell.Cell.new<u64>(0u64),
+        teardown_ns: std.cell.Cell.new<u64>(0u64),
+    }
+    let batch: u64 = 2u64
+    let s = bench.measure(
+        c, batch,
+        { c: TimedCase => c.setup_ns.set(c.setup_ns.get() + spin(10_000_000u64)); c.setup_ns.get() },
+        { _f => 1u64 },
+        { c: TimedCase, _f, _r => c.validate_ns.set(c.validate_ns.get() + spin(10_000_000u64)); "" },
+        { c: TimedCase, _f => c.teardown_ns.set(c.teardown_ns.get() + spin(10_000_000u64)) },
+    )
+    assert s.error == ""
+    assert s.errors == 0u64
+    assert c.setup_ns.get() > 0u64
+    assert c.validate_ns.get() > 0u64
+    assert c.teardown_ns.get() > 0u64
+    assert s.ns < c.setup_ns.get()
+    assert s.ns < c.validate_ns.get()
+    assert s.ns < c.teardown_ns.get()
+}
+
+struct FailCase {
+    next: std.cell.Cell<u64>,
+    checks: std.cell.Cell<u64>,
+    teardowns: std.cell.Cell<u64>,
+}
+
+test "validation failures are counted and keep the first message" {
+    let c = FailCase {
+        next: std.cell.Cell.new<u64>(0u64),
+        checks: std.cell.Cell.new<u64>(0u64),
+        teardowns: std.cell.Cell.new<u64>(0u64),
+    }
+    let batch: u64 = 6u64
+    let s = bench.measure(
+        c, batch,
+        { c: FailCase => let i: u64 = c.next.get(); c.next.set(i + 1u64); i },
+        { f => f * 2u64 },
+        { c: FailCase, f, r => c.checks.set(c.checks.get() + 1u64); if r != f * 2u64 { "wrong result" } else if f == 3u64 { "first failure" } else if f > 3u64 { "later failure" } else { "" } },
+        { c: FailCase, _f => c.teardowns.set(c.teardowns.get() + 1u64) },
+    )
+    assert s.error == "first failure"
+    assert s.errors == 3u64
+    assert s.operations == batch
+    assert c.checks.get() == batch
+    assert c.teardowns.get() == batch
+}
+
+/// Custom owned result type consumed through `std.Hash`.
+@derive(Copy, Hash, Eq)
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+struct VecCase {
+    base: u64,
+    extra: u64,
+    fresh: std.cell.Cell<u64>,
+    teardowns: std.cell.Cell<u64>,
+}
+
+struct Fixture {
+    items: Vec<u64>,
+}
+
+test "typed case fixture mut op and derived-Hash result" {
+    let c = VecCase {
+        base: 10u64,
+        extra: 2u64,
+        fresh: std.cell.Cell.new<u64>(0u64),
+        teardowns: std.cell.Cell.new<u64>(0u64),
+    }
+    let batch: u64 = 4u64
+    let s = bench.measure(
+        c, batch,
+        { c: VecCase => Fixture { items: [c.base, c.base + c.extra] } },
+        { mut f: Fixture => f.items.push(c.base); Pair { a: f.items.len(), b: f.items[0] + f.items[1] + f.items[2] } },
+        { c: VecCase, f, r => if f.items.len() == 3u64 && f.items[2] == c.base && r.a == 3u64 && r.b == 3u64 * c.base + c.extra { c.fresh.set(c.fresh.get() + 1u64); "" } else { "stale or wrong fixture" } },
+        { c: VecCase, f => if f.items.len() == 3u64 && f.items[2] == c.base { c.teardowns.set(c.teardowns.get() + 1u64) } },
+    )
+    assert s.error == ""
+    assert s.errors == 0u64
+    assert s.operations == batch
+    assert c.fresh.get() == batch
+    assert c.teardowns.get() == batch
+}
+
+test "owned non-Copy case fixture and result" {
+    let teardowns: u64 = 0u64
+    let batch: u64 = 8u64
+    let s = bench.measure(
+        "seed", batch,
+        { c => c.clone() },
+        { f => f.clone() },
+        { _c, f, r => if f == "seed" && r == "seed" { "" } else { "wrong str" } },
+        { _c, f => if f == "seed" { teardowns += 1u64 } },
+    )
+    assert s.error == ""
+    assert s.errors == 0u64
+    assert s.operations == batch
+    assert teardowns == batch
+}
+
+@overflow(wrap)
+priv fn lcg(seed: u64, rounds: u64) -> u64 {
+    let acc: u64 = seed
+    for i in 0..rounds {
+        acc = acc * 6364136223846793005u64 + 1442695040888963407u64 + i
+    }
+    acc
+}
+
+priv fn checked_lcg(batch: u64) -> bench.Sample {
+    bench.measure(
+        17u64, batch,
+        { c => c },
+        { f => lcg(f, 64u64) },
+        { _c, f, r => if r == lcg(f, 64u64) { "" } else { "wrong lcg" } },
+        { _c, _f => () },
+    )
+}
+
+test "checked result across multiple batch sizes" {
+    for batch in [1u64, 8u64, 64u64] {
+        let s = checked_lcg(batch)
+        assert s.error == ""
+        assert s.errors == 0u64
+        assert s.operations == batch
+        assert s.ns > 0u64
+    }
+}
+
+test "pure results are retained and work is not hoisted or discarded" {
+    let batch: u64 = 32u64
+    let noop = bench.measure(
+        0u64, batch,
+        { c => c },
+        { f => f },
+        { _c, _f, _r => "" },
+        { _c, _f => () },
+    )
+    let busy = bench.measure(
+        17u64, batch,
+        { c => c },
+        { f => lcg(f, 512u64) },
+        { _c, f, r => if r == lcg(f, 512u64) { "" } else { "wrong lcg" } },
+        { _c, _f => () },
+    )
+    assert noop.error == ""
+    assert busy.error == ""
+    assert noop.errors == 0u64
+    assert busy.errors == 0u64
+    assert busy.ns > noop.ns * 2u64 + 1000u64
+}
+
+priv fn named_setup(c: u64) -> u64 { c + 1u64 }
+priv fn named_op(mut f: u64) -> u64 { f + 1u64 }
+priv fn named_validate(c: u64, f: view u64, r: view u64) -> str {
+    if r == c + 2u64 && f == c + 1u64 { "" } else { "named callbacks disagree" }
+}
+priv fn named_teardown(_c: u64, _f: view u64) {}
+
+test "named functions work as callbacks" {
+    let s = bench.measure(4u64, 8u64, named_setup, named_op, named_validate, named_teardown)
+    assert s.error == ""
+    assert s.errors == 0u64
+    assert s.operations == 8u64
+}

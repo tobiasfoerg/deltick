@@ -1,0 +1,439 @@
+namespace bench
+
+/// Where a child process ended, as data a benchmark sample can validate without
+/// turning a failing command into an uncaught error.
+priv struct ExecResult {
+    stdout: str
+    ns: u64
+    error: str
+    exited: bool
+    exit_code: i64
+    signal: i64
+    cpu_us: i64 = -1
+    peak_bytes: i64 = -1
+}
+
+/// Ownership and exit state of one candidate direct child, read from waitid(2)
+/// without reaping it. `NotChild` also covers a pid that no longer exists.
+@derive(Copy)
+priv enum ChildState {
+    Running
+    Exited
+    NotChild
+    ProbeFailed
+}
+
+@derive(Copy)
+priv enum GroupState {
+    Present
+    Gone
+    ProbeFailed
+}
+
+priv const MAX_TIMEOUT_MS: u64 = 3600000
+priv const STOP_WAIT_NS: u64 = 2000000000
+priv const GROUP_WAIT_NS: u64 = 1000000000
+priv const POLL_SLEEP_NS: i64 = 10000000
+
+priv fn supported_unix() -> bool {
+    std.os.target() is .MacOs | .Linux
+}
+
+priv fn add_note(old: str, note: str) -> str {
+    if old.is_empty() { return note.clone() }
+    "${old}; ${note}"
+}
+
+priv fn validate_argv(argv: Vec<str>, timeout_ms: u64, mut out: str) -> bool {
+    if argv.len() == 0 {
+        out = "empty argv"
+        return false
+    }
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        out = "timeout_ms must be 1..3600000"
+        return false
+    }
+    if argv[0].is_empty() {
+        out = "empty program"
+        return false
+    }
+    for arg in argv {
+        if arg.contains("\0") {
+            out = "NUL in argv"
+            return false
+        }
+    }
+    true
+}
+
+/// Probes with waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT), which never reaps.
+/// Ok(None) means the pid is a live direct child; Ok(Some) means our child has
+/// exited and is kept as a zombie for wait4; ECHILD means it is not our child
+/// (already reaped, recycled, or unknown).
+priv fn child_state(pid: i64) -> ChildState needs { std.sys.ProcSys } {
+    if pid <= 1i64 || pid > 2147483647i64 { return ChildState.NotChild }
+    let res: std.Result<Option<std.sys.WaitIdInfo>, std.sys.IoError> = try std.sys.wait_no_reap(
+        std.sys.P_PID, pid.to_i32(), true,
+    )
+    match move res {
+        std.Result.Ok { value: maybe } => match maybe {
+            Option.Some { value: info } => if info.pid == pid.to_i32() { ChildState.Exited } else { ChildState.ProbeFailed },
+            Option.None => ChildState.Running,
+        },
+        std.Result.Err { error: e } => match e.kind {
+            std.sys.IoKind.Other { code } => if code == std.os.ECHILD { ChildState.NotChild } else { ChildState.ProbeFailed },
+            _ => ChildState.ProbeFailed,
+        },
+    }
+}
+
+/// Raw kill(2) result as an errno code (0 on success) so callers can tell
+/// ESRCH (no such process/group) apart from a real probe failure or EPERM.
+priv fn signal_errno(pid: i32, sig: i32) -> i32 needs { std.sys.ProcSys } {
+    let res: std.Result<i32, std.os.Errno> = try std.sys.ProcSys.send_signal(pid, sig)
+    match res {
+        std.Result.Ok { .. } => 0i32,
+        std.Result.Err { error: e } => e.code,
+    }
+}
+
+/// A process group id is valid only while a member (including an unreaped leader)
+/// remains; kill(-pgid, 0) tells us without spawning any helper process.
+priv fn group_state(pgid: i64) -> GroupState needs { std.sys.ProcSys } {
+    if pgid <= 1i64 || pgid > 2147483647i64 { return GroupState.ProbeFailed }
+    let code = signal_errno(0i32 - pgid.to_i32(), 0)
+    if code == 0i32 {
+        GroupState.Present
+    } else if code == std.os.ESRCH {
+        GroupState.Gone
+    } else {
+        GroupState.ProbeFailed
+    }
+}
+
+priv fn kill_group(pgid: i64) -> bool needs { std.sys.ProcSys } {
+    if pgid <= 1i64 || pgid > 2147483647i64 { return false }
+    let code = signal_errno(0i32 - pgid.to_i32(), std.sys.SIGKILL)
+    // On macOS a group holding only unreaped zombies answers EPERM: there is
+    // nothing left to signal, and the post-reap group probe still verifies cleanup.
+    code == 0i32 || code == std.os.ESRCH || code == std.os.EPERM
+}
+
+priv fn wait_group_gone(pgid: i64, timeout_ns: u64) -> bool needs { std.sys.ProcSys, std.sys.Host } {
+    let started = std.perf.now_ns()
+    loop {
+        match group_state(pgid) {
+            GroupState.Gone => return true,
+            GroupState.ProbeFailed => return false,
+            GroupState.Present => (),
+        }
+        let now = std.perf.now_ns()
+        if now >= started && now - started >= timeout_ns { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: POLL_SLEEP_NS })
+    }
+}
+
+/// Read without reaping: an exited leader reserves the process group ID until
+/// the last group signal. EOF alone does not mean the child has exited.
+priv fn collect(mut child: std.sys.IoChild, pid: i64, deadline: u64, mut bytes: std.bytes.Bytes) -> str needs { std.sys.Host, std.sys.ProcSys } {
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { return "timed out" }
+        let read = try child.read_stdout_within(mut bytes, deadline - now)
+        match read {
+            .Err(e) => {
+                if e.kind is .TimedOut { return "timed out" }
+                return "stdout read failed"
+            },
+            .Ok(n) => if n == 0 { break },
+        }
+        if bytes.len() > 16777216 { return "stdout exceeds 16 MiB" }
+    }
+    loop {
+        if std.perf.now_ns() >= deadline { return "timed out" }
+        match child_state(pid) {
+            .Exited => return "",
+            .Running => std.sys.Clock.sleep(std.time.nanos(25000)),
+            _ => return "cannot verify child state",
+        }
+    }
+}
+
+/// Launches argv directly (no shell), captures stdout, bounds the whole run
+/// including pipe draining with timeout_ms, and cleans up the owned process group.
+priv fn run_bounded(argv: Vec<str>, timeout_ms: u64) -> ExecResult needs { std.sys.Host, std.sys.ProcSys } {
+    let r: ExecResult = ExecResult {
+        stdout: "", ns: 0, error: "", exited: false, exit_code: -1, signal: 0,
+    }
+    let bad: str = ""
+    if !validate_argv(argv, timeout_ms, mut bad) {
+        r.error = bad
+        return r
+    }
+    if !supported_unix() {
+        r.error = "process execution requires macOS or Linux"
+        return r
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let started = std.perf.now_ns()
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(
+        cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true },
+    )
+    match move spawned {
+        std.Result.Err { error: e } => {
+            let now = std.perf.now_ns()
+            r.ns = if now > started { now - started } else { 0u64 }
+            r.error = "spawn failed: ${std.sys.IoKind.message(e.kind)}"
+            r
+        },
+        std.Result.Ok { value: child } => {
+            let child_pid = std.sys.IoChild.pid(child).to_i64()
+            let bytes = std.bytes.Bytes.new()
+            r.error = collect(mut child, child_pid, started + timeout_ms * 1000000, mut bytes)
+            r.ns = std.perf.now_ns() - started
+            if !r.error.is_empty() {
+                std.sys.IoChild.abort(move child)
+            } else {
+                if !kill_group(child_pid) { r.error = "cannot clean up child process group" }
+                match std.sys.IoChild.detach(move child) {
+                    .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+                        std.sys.IoChild.abort(move leftover)
+                        r.error = "failed to release child pipes"
+                    },
+                    .Ok(pid) => {
+                        if pid.to_i64() != child_pid { r.error = "child was already reaped" }
+                        else {
+                            let waited = try std.perf.wait4_rusage(pid.to_i32())
+                            if waited is .Ok(usage) {
+                                r.exited = true
+                                r.cpu_us = rusage_cpu_us(usage.1)
+                                r.peak_bytes = rusage_peak_bytes(usage.1)
+                                match usage.0 {
+                                    .Code { code } => r.exit_code = code.to_i64(),
+                                    .Signal { number } => r.signal = number.to_i64(),
+                                    .Unknown => r.exited = false,
+                                }
+                            } else { r.error = "could not reap child" }
+                        }
+                    },
+                }
+                r.stdout = std.text.from_utf8_lossy(bytes.view_of())
+            }
+            if !wait_group_gone(child_pid, GROUP_WAIT_NS) {
+                r.error = add_note(r.error, "owned process group ${child_pid} survived cleanup")
+            }
+            r
+        },
+    }
+}
+
+priv fn validate_status_and_output(move r: ExecResult, expected_status: u64, expected_stdout: Option<str>) -> str {
+    let err: str = r.error
+    if r.exited {
+        if r.signal > 0i64 {
+            err = add_note(err, "terminated by signal ${r.signal}")
+        } else if r.exit_code != expected_status.to_i64() {
+            err = add_note(err, "exit status ${r.exit_code} (expected ${expected_status})")
+        }
+        if expected_stdout is Option.Some { value: want } {
+            if r.stdout != want {
+                err = add_note(
+                    err,
+                    "stdout mismatch (expected ${want.len()} bytes, got ${r.stdout.len()} bytes)",
+                )
+            }
+        }
+    } else if err.is_empty() {
+        err = add_note(err, "process did not exit normally")
+    }
+    err
+}
+
+/// Runs one command directly (argv[0] is the program) with a bounded wall timeout,
+/// validates its exit status and optional exact stdout, and kills any leftover owned
+/// process-group descendants before returning. Sample.ns is launch-to-observed-exit
+/// wall time; wait4 supplies process CPU and peak RSS outside the timing boundary.
+pub fn command(argv: Vec<str>, status: u64, stdout: Option<str>, timeout_ms: u64) -> Sample needs { std.sys.Host, std.sys.ProcSys } {
+    let s = empty()
+    s.operations = 1
+    if status > 255u64 {
+        s.error = "invalid expected status"
+        s.errors = 1
+        return s
+    }
+    let r = run_bounded(argv, timeout_ms)
+    s.ns = r.ns
+    s.cpu_us = r.cpu_us
+    s.peak_bytes = r.peak_bytes
+    s.error = validate_status_and_output(move r, status, stdout)
+    s.errors = if s.error.is_empty() { 0 } else { 1 }
+    s
+}
+
+/// Like command(argv, 0, .None, timeout_ms), returning the captured stdout through
+/// `output` even when the exit status fails validation (empty when the process did
+/// not finish normally). Output is decoded as UTF-8 the way std.sys.Output does.
+pub fn capture(argv: Vec<str>, timeout_ms: u64, mut output: str) -> Sample needs { std.sys.Host, std.sys.ProcSys } {
+    let s = empty()
+    s.operations = 1
+    let r = run_bounded(argv, timeout_ms)
+    s.ns = r.ns
+    s.cpu_us = r.cpu_us
+    s.peak_bytes = r.peak_bytes
+    output = r.stdout.clone()
+    s.error = validate_status_and_output(move r, 0u64, Option.None)
+    s.errors = if s.error.is_empty() { 0 } else { 1 }
+    s
+}
+
+/// Starts a managed process directly (argv[0] is the program, no shell) in its own
+/// session/process group with null stdio. Returns its positive pid as the handle,
+/// or a non-positive value when argv/platform is invalid or spawning fails.
+/// Unix (macOS/Linux) only; package-private so bench's HTTP workload can manage it.
+priv fn start(argv: Vec<str>) -> i64 needs { std.sys.Host, std.sys.ProcSys } {
+    let bad: str = ""
+    if !validate_argv(argv, 1u64, mut bad) { return -1 }
+    if !supported_unix() { return -1 }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        std.Result.Err { .. } => -1,
+        std.Result.Ok { value: child } => {
+            match std.sys.IoChild.detach(move child) {
+                std.Result.Ok { value: pid } => if pid == 0u32 { -2 } else { pid.to_i64() },
+                std.Result.Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+                    std.sys.IoChild.abort(move leftover)
+                    -3
+                },
+            }
+        },
+    }
+}
+
+/// True only while `pid` is a live managed direct child of this process. Exited
+/// children (including unreaped zombies), stopped/unknown/recycled pids and failed
+/// probes all answer false. Unix (macOS/Linux) only.
+priv fn alive(pid: i64) -> bool needs { std.sys.Host, std.sys.ProcSys } {
+    if !supported_unix() { return false }
+    if pid <= 1i64 || pid == std.sys.Process.pid().to_i64() { return false }
+    child_state(pid) is ChildState.Running
+}
+
+priv fn rusage_cpu_us(ru: std.perf.RusageDelta) -> i64 {
+    let total = if ru.user_ns > std.u64.MAX - ru.sys_ns { std.u64.MAX } else { ru.user_ns + ru.sys_ns }
+    let us = total / 1000u64
+    if us > 9223372036854775807u64 { 9223372036854775807i64 } else { us.to_i64() }
+}
+
+priv fn rusage_peak_bytes(ru: std.perf.RusageDelta) -> i64 {
+    match ru.peak_rss_bytes {
+        Option.Some { value: bytes } => if bytes > 9223372036854775807u64 {
+            9223372036854775807i64
+        } else {
+            bytes.to_i64()
+        },
+        Option.None => -1i64,
+    }
+}
+
+/// Stops a managed child and its owned process group, waits boundedly for it to
+/// become a zombie using waitid without reaping, then reaps it with wait4(2) and
+/// fills sample.cpu_us (user+sys microseconds) and sample.peak_bytes (peak RSS
+/// bytes) from its rusage. Failures and incomplete cleanup append to sample.error;
+/// unavailable measurements stay -1. Only a pid still proven to be our direct
+/// child is ever signalled. A failed state probe stops immediately, never blocking
+/// in wait4. Unix (macOS/Linux) only.
+priv fn stop(pid: i64, mut sample: Sample) needs { std.sys.Host, std.sys.ProcSys } {
+    sample.cpu_us = -1
+    sample.peak_bytes = -1
+    if !supported_unix() {
+        sample.error = add_note(sample.error, "process lifecycle requires macOS or Linux")
+        return
+    }
+    if pid <= 1i64 || pid > 2147483647i64 || pid == std.sys.Process.pid().to_i64() {
+        sample.error = add_note(sample.error, "invalid process handle")
+        return
+    }
+    match child_state(pid) {
+        ChildState.Running => (),
+        ChildState.Exited => (),
+        ChildState.NotChild => {
+            sample.error = add_note(sample.error, "process ${pid} is not an owned child")
+            return
+        },
+        ChildState.ProbeFailed => {
+            sample.error = add_note(sample.error, "could not verify ownership of process ${pid}")
+            return
+        },
+    }
+    let kill_res: std.Result<(), std.os.Errno> = try std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)
+    match kill_res {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error: e } => if e.code != std.os.ESRCH {
+            sample.error = add_note(sample.error, "could not signal process ${pid}: ${std.os.Errno.message(e)}")
+        },
+    }
+    if !kill_group(pid) {
+        sample.error = add_note(sample.error, "could not signal owned process group ${pid}")
+    }
+    let deadline = std.perf.now_ns() + STOP_WAIT_NS
+    let reap_ready = false
+    let probe_failed = false
+    loop {
+        match child_state(pid) {
+            ChildState.Exited => {
+                reap_ready = true
+                break
+            },
+            ChildState.NotChild => {
+                // Our child disappeared without us reaping it; wait4 below answers ECHILD
+                // immediately rather than blocking, so still report it as a reap failure.
+                reap_ready = true
+                break
+            },
+            ChildState.Running => (),
+            ChildState.ProbeFailed => {
+                probe_failed = true
+                break
+            },
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: POLL_SLEEP_NS })
+    }
+    if probe_failed {
+        sample.error = add_note(sample.error, "could not verify exit of process ${pid}")
+        return
+    }
+    if !reap_ready {
+        sample.error = add_note(sample.error, "timed out waiting for process ${pid} to exit")
+        return
+    }
+    let waited: std.Result<(std.sys.Exit, std.perf.RusageDelta), std.os.Errno> = try std.perf.wait4_rusage(pid.to_i32())
+    match waited {
+        std.Result.Ok { value: usage } => {
+            sample.cpu_us = rusage_cpu_us(usage.1)
+            sample.peak_bytes = rusage_peak_bytes(usage.1)
+        },
+        std.Result.Err { error: e } => {
+            sample.error = add_note(sample.error, "could not reap process ${pid}: ${std.os.Errno.message(e)}")
+        },
+    }
+    if !wait_group_gone(pid, GROUP_WAIT_NS) {
+        sample.error = add_note(sample.error, "owned process group ${pid} still has surviving processes")
+    }
+}

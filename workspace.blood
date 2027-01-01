@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.30"
+    members: [".", "lib", "examples/native", "fixtures/web_server"]
+}

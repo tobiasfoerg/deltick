@@ -1,0 +1,8 @@
+{
+  "conditions": "range [0,size); independent vector per operation",
+  "cases": [
+    {"kind":"native", "id":"sum/32", "fixture":"range-v1/32", "argv":["./out/sums"], "batch":1024},
+    {"kind":"native", "id":"sum/1024", "fixture":"range-v1/1024", "argv":["./out/sums"], "batch":128},
+    {"kind":"native", "id":"copy/32", "fixture":"range-v1/32", "argv":["./out/sums"], "batch":128}
+  ]
+}

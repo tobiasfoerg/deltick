@@ -1,0 +1,34 @@
+namespace bench
+
+test "failed half excludes its matched partner, preserving raw evidence" {
+    let c = Case { id: "pair", kind: "command" }
+    let a = empty()
+    a.ns = 100
+    a.operations = 1
+    let rows: Vec<Observation> = [
+        observe("base", 0, true, false, a.clone()),
+        observe("head", 0, true, false, a.clone()),
+        observe("base", 0, false, false, a.clone()),
+        observe("head", 0, false, false, empty()),
+        observe("head", 1, false, false, a.clone()),
+        observe("base", 1, false, false, move a)
+    ]
+    let r = summarize(c, true, move rows)
+    assert(r.failed_samples == 1 && r.excluded_rounds == 1)
+    assert(!r.observations[2].included && r.observations[5].included)
+    let .Some(b) = r.base_ns else {
+        assert(false)
+        return
+    }
+    assert(b.count == 1)
+}
+
+test "nearest ranks preserve latency order in raw output" {
+    let s = empty()
+    s.ns = 100
+    s.operations = 3
+    s.latency_ns = [40, 10, 30]
+    let r = observe("base", 0, false, true, move s)
+    assert(r.p50_ns == .Some(30) && r.p99_ns == .Some(40))
+    assert(r.sample.latency_ns[0] == 40)
+}

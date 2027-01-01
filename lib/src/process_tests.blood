@@ -1,0 +1,263 @@
+namespace bench
+
+priv fn test_pid_running(pid: i64) -> bool needs { std.sys.Host } {
+    if pid <= 1i64 { return false }
+    try {
+        let _ = std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn test_wait_pid_gone(pid: i64) -> bool needs { std.sys.Host } {
+    if pid <= 1i64 { return true }
+    for _ in 0..200 {
+        if !test_pid_running(pid) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000i64 })
+    }
+    !test_pid_running(pid)
+}
+
+priv fn test_read_pid(path: str) -> i64 needs { std.sys.Host } {
+    for _ in 0..400 {
+        let maybe: Option<str> = try {
+            Option.Some { value: std.sys.Fs.read_text(path)? }
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        if maybe is Option.Some { value: text } {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() {
+                return try {
+                    std.num.parse_i64(trimmed)?
+                } catch {
+                    std.Malformed { .. } => -1i64,
+                    std.Overflow { .. } => -1i64,
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000i64 })
+    }
+    -1i64
+}
+
+priv fn test_wait_not_alive(pid: i64) -> bool needs { std.sys.Host, std.sys.ProcSys } {
+    for _ in 0..200 {
+        if !alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000i64 })
+    }
+    !alive(pid)
+}
+
+test "command validates exit status and exact stdout without leaking output in errors" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let ok = command(["/bin/sh", "-c", "printf ok"], 0u64, .Some("ok"), 2000u64)
+        assert(ok.error.is_empty())
+        assert(ok.ns > 0u64 && ok.operations == 1u64 && ok.errors == 0u64)
+        assert(ok.cpu_us >= 0i64 && ok.peak_bytes > 0i64)
+
+        let bad_status = command(["/bin/sh", "-c", "exit 7"], 0u64, .None, 2000u64)
+        assert(!bad_status.error.is_empty() && bad_status.errors == 1u64)
+        assert(bad_status.error.contains("7"))
+
+        let want_status = command(["/bin/sh", "-c", "exit 7"], 7u64, .None, 2000u64)
+        assert(want_status.error.is_empty() && want_status.errors == 0u64)
+
+        let bad_out = command(["/bin/sh", "-c", "printf secret-value"], 0u64, .Some("right"), 2000u64)
+        assert(!bad_out.error.is_empty() && bad_out.error.contains("stdout mismatch"))
+        assert(!bad_out.error.contains("secret-value"))
+
+        let any_out = command(["/bin/sh", "-c", "printf secret-value"], 0u64, .None, 2000u64)
+        assert(any_out.error.is_empty())
+    }
+}
+
+test "command rejects invalid arguments and missing programs without hanging" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let no_args: Vec<str> = []
+        let a = command(no_args, 0u64, .None, 1000u64)
+        assert(!a.error.is_empty() && a.errors == 1u64)
+
+        let zero = command(["/bin/echo", "x"], 0u64, .None, 0u64)
+        assert(!zero.error.is_empty())
+
+        let huge = command(["/bin/echo", "x"], 0u64, .None, 3600001u64)
+        assert(!huge.error.is_empty())
+
+        let bad_status = command(["/bin/echo", "x"], 256u64, .None, 1000u64)
+        assert(!bad_status.error.is_empty() && bad_status.ns == 0u64)
+
+        let missing = command(["/definitely/missing/bench-program"], 0u64, .None, 1000u64)
+        assert(!missing.error.is_empty() && missing.errors == 1u64 && missing.ns > 0u64)
+        assert(!missing.error.contains("/definitely/missing"))
+    }
+}
+
+test "command timeout is bounded and kills owned descendants holding the pipe" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bench-timeout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(std.r#test.TempDir.path(dir), "helper.pid")
+        let script = "sleep 20 & echo $$! > '${pidfile}'; sleep 20"
+        let argv: Vec<str> = ["/bin/sh", "-c", script]
+        let started = std.perf.now_ns()
+        let s = command(argv, 0u64, .None, 150u64)
+        let elapsed_ms = (std.perf.now_ns() - started) / 1000000u64
+        assert(!s.error.is_empty() && s.error.contains("timed out") && s.errors == 1u64)
+        assert(elapsed_ms < 1500u64)
+        let helper = test_read_pid(pidfile)
+        assert(helper > 1i64)
+        assert(test_wait_pid_gone(helper))
+    }
+}
+
+test "closing stdout does not end timing or bypass the deadline" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let s = command(["/bin/sh", "-c", "exec 1>&-; exec sleep 15"], 0, .None, 100)
+        assert(s.error.contains("timed out"))
+        assert(s.ns >= 90000000 && s.ns < 1500000000)
+    }
+}
+
+test "command kills a leftover descendant after a failed exit status" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bench-failed-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(std.r#test.TempDir.path(dir), "helper.pid")
+        let script = "sleep 20 >/dev/null 2>&1 & echo $$! > '${pidfile}'; exit 3"
+        let argv: Vec<str> = ["/bin/sh", "-c", script]
+        let s = command(argv, 0u64, .None, 2000u64)
+        assert(!s.error.is_empty() && s.error.contains("3") && s.errors == 1u64)
+        let helper = test_read_pid(pidfile)
+        assert(helper > 1i64)
+        assert(test_wait_pid_gone(helper))
+    }
+}
+
+test "command cleans a detached descendant even when the sample succeeds" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bench-success-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(std.r#test.TempDir.path(dir), "helper.pid")
+        let script = "sleep 20 >/dev/null 2>&1 & echo $$! > '${pidfile}'; printf started"
+        let argv: Vec<str> = ["/bin/sh", "-c", script]
+        let s = command(argv, 0u64, .Some("started"), 2000u64)
+        assert(s.error.is_empty() && s.errors == 0u64)
+        let helper = test_read_pid(pidfile)
+        assert(helper > 1i64)
+        assert(test_wait_pid_gone(helper))
+    }
+}
+
+test "capture returns stdout and follows command validation rules" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let out: str = "stale"
+        let ok = capture(["/bin/sh", "-c", "printf hello"], 1000u64, mut out)
+        assert(ok.error.is_empty() && ok.ns > 0u64 && ok.operations == 1u64)
+        assert(out == "hello")
+
+        let out2: str = ""
+        let bad = capture(["/bin/sh", "-c", "printf body; exit 4"], 1000u64, mut out2)
+        assert(!bad.error.is_empty() && bad.errors == 1u64 && bad.error.contains("4"))
+        assert(out2 == "body")
+
+        let out3: str = "stale"
+        let timed = capture(["/bin/sleep", "20"], 120u64, mut out3)
+        assert(!timed.error.is_empty() && timed.error.contains("timed out"))
+        assert(out3.is_empty())
+    }
+}
+
+test "managed process starts, reports alive, stops with metrics, and rejects a second stop" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let pid = start(["/bin/sleep", "20"])
+        assert(pid > 1i64)
+        assert(alive(pid))
+        let s = empty()
+        stop(pid, mut s)
+        assert(s.error.is_empty())
+        assert(!alive(pid))
+        assert(s.cpu_us >= 0i64)
+        assert(s.peak_bytes > 0i64)
+
+        let again = empty()
+        stop(pid, mut again)
+        assert(!again.error.is_empty())
+        assert(!alive(pid))
+    }
+}
+
+test "managed process alive is false for an exited zombie yet stop still reaps and measures it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let pid = start(["/bin/sh", "-c", "exit 0"])
+        assert(pid > 1i64)
+        assert(test_wait_not_alive(pid))
+        let s = empty()
+        stop(pid, mut s)
+        assert(s.error.is_empty())
+        assert(s.cpu_us >= 0i64)
+        assert(s.peak_bytes > 0i64)
+        assert(!alive(pid))
+    }
+}
+
+test "stop kills the managed child's owned descendants and reports worker lifecycle" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("bench-managed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(std.r#test.TempDir.path(dir), "helper.pid")
+        let script = "sleep 20 & echo $$! > '${pidfile}'; wait"
+        let argv: Vec<str> = ["/bin/sh", "-c", script]
+        let pid = start(argv)
+        assert(pid > 1i64)
+        let helper = test_read_pid(pidfile)
+        assert(helper > 1i64)
+        assert(alive(pid))
+        let s = empty()
+        stop(pid, mut s)
+        assert(s.error.is_empty())
+        assert(!alive(pid))
+        assert(test_wait_pid_gone(helper))
+    }
+}
+
+test "start and stop reject invalid handles without touching unrelated processes" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let no_args: Vec<str> = []
+        assert(start(no_args) <= 0i64)
+        assert(start([""]) <= 0i64)
+        assert(start(["/definitely/missing/bench-program"]) <= 0i64)
+        assert(start(["/bin/echo", "bad\0arg"]) <= 0i64)
+
+        assert(!alive(0i64) && !alive(-5i64))
+        assert(!alive(std.sys.Process.pid().to_i64()))
+        assert(!alive(2147483647i64))
+
+        let s0 = empty()
+        stop(0i64, mut s0)
+        assert(!s0.error.is_empty() && s0.cpu_us < 0i64 && s0.peak_bytes < 0i64)
+
+        let me = empty()
+        let own = std.sys.Process.pid().to_i64()
+        stop(own, mut me)
+        assert(!me.error.is_empty())
+        assert(!alive(own))
+
+        // A pid that is not our child (or does not exist): ownership rejects it fast without a signal.
+        assert(!alive(2i64))
+        let foreign = empty()
+        let t0 = std.perf.now_ns()
+        stop(2i64, mut foreign)
+        let foreign_ms = (std.perf.now_ns() - t0) / 1000000u64
+        assert(!foreign.error.is_empty() && foreign.error.contains("not an owned child"))
+        assert(foreign_ms < 500u64)
+
+        let unknown = empty()
+        let t1 = std.perf.now_ns()
+        stop(2147483647i64, mut unknown)
+        let unknown_ms = (std.perf.now_ns() - t1) / 1000000u64
+        assert(!unknown.error.is_empty() && unknown_ms < 500u64)
+    }
+}

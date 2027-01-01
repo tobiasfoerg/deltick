@@ -1,0 +1,12 @@
+namespace bench
+
+test "reject stale worker fixtures and mismatched batch counts" {
+    let c = Case { id: "count", kind: "native", fixture: "v2", batch: 32 }
+    let r = Reply { id: "count", fixture: "v1", sample: empty() }
+    r.sample.operations = 32
+    assert(!unpack(c, std.json.encode(r), empty()).error.is_empty())
+    r.fixture = "v2"
+    assert(unpack(c, std.json.encode(r), empty()).error.is_empty())
+    r.sample.operations = 1
+    assert(!unpack(c, std.json.encode(r), empty()).error.is_empty())
+}

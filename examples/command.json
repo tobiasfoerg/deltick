@@ -1,0 +1,6 @@
+{
+  "conditions": "fresh process, OS caches retained",
+  "cases": [
+    {"id": "echo/hello", "kind": "command", "argv": ["/bin/echo", "hello"], "stdout": "hello\n"}
+  ]
+}

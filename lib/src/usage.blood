@@ -1,0 +1,18 @@
+namespace bench
+
+// 64-bit Darwin and Linux rusage: two timevals followed by fourteen longs.
+@repr(C)
+priv struct Usage {
+    words: [i64; 18]
+}
+
+pub extern service UsageSys {
+    fn read(who: i32, mut usage: Usage) -> i32 = "getrusage"
+}
+
+priv fn client_cpu_us() -> i64 needs { UsageSys } {
+    let ru = Usage { words: [0i64; 18] }
+    if UsageSys.read(0, mut ru) != 0 { return -1 }
+    // Darwin stores microseconds in 32 bits followed by padding.
+    (ru.words[0] + ru.words[2]) * 1000000 + (ru.words[1] & 4294967295) + (ru.words[3] & 4294967295)
+}

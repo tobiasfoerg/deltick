@@ -1,0 +1,199 @@
+namespace bench
+
+@derive(std.Json)
+pub struct Observation {
+    pub side: str
+    pub round: u64
+    pub warmup: bool
+    pub included: bool
+    pub sample: Sample
+    pub correct_per_second: Option<f64> = .None
+    pub p50_ns: Option<u64> = .None
+    pub p95_ns: Option<u64> = .None
+    pub p99_ns: Option<u64> = .None
+    pub client_cpu_busy: bool = false
+}
+
+priv fn rank(times: Vec<u64>, pct: u64) -> u64 {
+    times[(times.len() * pct + 99) / 100 - 1]
+}
+
+priv fn observe(side: str, round: u64, warmup: bool, web: bool, move s: Sample) -> Observation {
+    if s.error.is_empty() && (s.ns == 0 || s.operations == 0 || s.errors > 0) {
+        s.error = "invalid duration, operation count or failed requests"
+    }
+    let row = Observation { side: side.clone(), round, warmup, included: false, sample: move s }
+    if web && row.sample.ns > 0 {
+        row.client_cpu_busy = row.sample.client_cpu_us >= 0 && row.sample.client_cpu_us.to_f64() * 1000.0 >= row.sample.ns.to_f64() * 0.9
+        row.correct_per_second = .Some(row.sample.operations.to_f64() * 1000000000.0 / row.sample.ns.to_f64())
+        let times = row.sample.latency_ns.clone()
+        if !times.is_empty() {
+            times.sort()
+            row.p50_ns = .Some(rank(times, 50))
+            row.p95_ns = .Some(rank(times, 95))
+            row.p99_ns = .Some(rank(times, 99))
+        }
+    }
+    row
+}
+
+@derive(std.Json)
+pub struct ResultSet {
+    pub id: str
+    pub kind: str
+    pub scope: str
+    pub fixture: str
+    pub operations_per_sample: u64
+    pub concurrency: u64
+    pub failed_samples: u64 = 0
+    pub excluded_rounds: u64 = 0
+    pub base_ns: Option<std.perf.stats.SpreadSummary> = .None
+    pub head_ns: Option<std.perf.stats.SpreadSummary> = .None
+    pub comparison: Option<std.perf.stats.PerfVerdict> = .None
+    pub observations: Vec<Observation> = []
+}
+
+priv fn summarize(c: Case, paired: bool, move rows: Vec<Observation>) -> ResultSet {
+    let scope = if c.kind == "http" {
+        if c.argv.is_empty() { "external server (unavailable)" } else { "managed server lifecycle" }
+    } else if c.kind == "native" { "worker lifecycle" } else { "command lifecycle" }
+    let ops = if c.kind == "http" { c.requests } else if c.kind == "native" { c.batch } else { 1 }
+    let result = ResultSet {
+        id: c.id.clone(), kind: c.kind.clone(), fixture: c.fixture.clone(), scope,
+        operations_per_sample: ops, concurrency: c.concurrency
+    }
+    let base: Vec<u64> = []
+    let head: Vec<u64> = []
+    let width: u64 = if paired { 2 } else { 1 }
+    for r in 0..(rows.len() / width) {
+        let i = r * width
+        let valid = true
+        for j in i..(i + width) {
+            if !rows[j].sample.error.is_empty() {
+                valid = false
+                result.failed_samples += 1
+            }
+        }
+        if rows[i].warmup { continue }
+        if !valid {
+            result.excluded_rounds += 1
+            continue
+        }
+        for j in i..(i + width) {
+            rows[j].included = true
+            if rows[j].side == "base" { base.push(rows[j].sample.ns) }
+            else { head.push(rows[j].sample.ns) }
+        }
+    }
+    result.base_ns = std.perf.stats.summarize_spread_ns(base)
+    if paired && !base.is_empty() {
+        result.head_ns = std.perf.stats.summarize_spread_ns(head)
+        result.comparison = .Some(std.perf.stats.analyze_ns(head, base, std.perf.stats.VerdictConfig.default()))
+    }
+    result.observations = move rows
+    result
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub tool: str = "blood-bench/0.1.0"
+    pub compiler: str = "Blood 0.0.30"
+    pub allocations: str = "native timed thread totals; null when unavailable"
+    pub os: str
+    pub arch: str
+    pub cpus: u64
+    pub started_unix_ns: i64
+    pub plan_fingerprint: str
+    pub conditions: str
+    pub base: str
+    pub head: Option<str>
+    pub base_rev: str
+    pub head_rev: str
+    pub build: str
+    pub timeout_ms: u64
+    pub warmup: u64
+    pub repeats: u64
+    pub error: str = ""
+    pub ok: bool = true
+    pub results: Vec<ResultSet> = []
+}
+
+priv fn spread(name: str, data: Option<std.perf.stats.SpreadSummary>, ops: u64) -> str {
+    let .Some(s) = data else { return "  $name: no valid measurements\n" }
+    let note = if s.count < 6 { " (sparse)" } else if s.relative_iqr > 0.10 || s.relative_mad > 0.08 { " (noisy)" } else { "" }
+    let ns = std.text.fmt_f64_fixed(s.median / ops.to_f64(), 2)
+    let mad = std.text.fmt_f64_fixed(s.relative_mad * 100.0, 1)
+    "  $name: n=${s.count} median $ns ns/op, relative MAD $mad%$note\n"
+}
+
+priv fn resources(item: ResultSet, side: str, client: bool) -> str {
+    let cpu: Vec<u64> = []
+    let allocs: Vec<u64> = []
+    let bytes: Vec<u64> = []
+    let peak: i64 = -1
+    for row in item.observations {
+        if row.side != side || !row.included { continue }
+        let us = if client { row.sample.client_cpu_us } else { row.sample.cpu_us }
+        let rss = if client { row.sample.client_peak_bytes } else { row.sample.peak_bytes }
+        if us >= 0 { cpu.push(us.to_u64()) }
+        if rss > peak { peak = rss }
+        if row.sample.heap_allocs is .Some(a) { allocs.push(a) }
+        if row.sample.heap_bytes is .Some(b) { bytes.push(b) }
+    }
+    let label = if client { "client" } else { item.scope.clone() }
+    let time = if std.perf.stats.summarize_spread_ns(cpu) is .Some(s) { "${s.median} us" } else { "unavailable" }
+    let memory = if peak >= 0 { "$peak bytes" } else { "unavailable" }
+    let line = "  $side $label: median CPU $time, peak RSS $memory\n"
+    if std.perf.stats.summarize_spread_ns(allocs) is .Some(a) {
+        if std.perf.stats.summarize_spread_ns(bytes) is .Some(b) {
+            let n = item.operations_per_sample.to_f64()
+            line.push("  $side timed heap: ${std.text.fmt_f64_fixed(a.median / n, 3)} allocations/op, ${std.text.fmt_f64_fixed(b.median / n, 2)} bytes/op\n")
+        }
+    }
+    line
+}
+
+priv fn comparison_line(v: std.perf.stats.PerfVerdict) -> str {
+    let (lo, hi) = v.ci()
+    let label = match v {
+        .Faster { .. } => "faster",
+        .Slower { .. } => "slower",
+        .Inconclusive { reason, .. } => "inconclusive: ${std.text.show(reason)}",
+    }
+    "  base/head time: ${std.text.fmt_f64_fixed(v.ratio(), 3)}x (95% CI ${std.text.fmt_f64_fixed(lo, 3)}–${std.text.fmt_f64_fixed(hi, 3)}), $label\n"
+}
+
+pub fn summary(report: Report) -> str {
+    if !report.error.is_empty() { return "run failed: ${report.error}\n" }
+    let text = "${report.tool} ${report.os}/${report.arch} warmup=${report.warmup} repeats=${report.repeats}\n"
+    for item in report.results {
+        text.push("${item.id} (${item.kind}) failed=${item.failed_samples} excluded=${item.excluded_rounds}\n")
+        text.push(spread("base", item.base_ns, item.operations_per_sample))
+        text.push(resources(item, "base", false))
+        if item.kind == "http" { text.push(resources(item, "base", true)) }
+        if report.head.is_some() {
+            text.push(spread("head", item.head_ns, item.operations_per_sample))
+            text.push(resources(item, "head", false))
+            if item.kind == "http" { text.push(resources(item, "head", true)) }
+            if item.comparison is .Some(v) { text.push(comparison_line(v)) }
+        }
+        for row in item.observations {
+            let s = row.sample
+            if !s.error.is_empty() {
+                text.push("  FAIL ${row.side} round=${row.round} warmup=${row.warmup}: ${s.error}\n")
+            }
+            if row.warmup { continue }
+            if row.correct_per_second is .Some(rate) {
+                text.push("  ${row.side}: ${std.text.fmt_f64_fixed(rate, 1)} correct/s errors=${s.errors}")
+                if s.startup_ns > 0 { text.push(" startup=${s.startup_ns} ns") }
+                if row.p50_ns is .Some(p) {
+                    text.push(" p50/95/99 ns: $p/${row.p95_ns ?? 0}/${row.p99_ns ?? 0}")
+                }
+                if s.latency_ns.len() < 100 { text.push(" (sparse tail)") }
+                if row.client_cpu_busy { text.push(" (client near one CPU; check saturation)") }
+                text.push("\n")
+            }
+        }
+    }
+    text
+}

@@ -1,0 +1,40 @@
+namespace bench
+
+@derive(std.Json)
+priv struct Reply {
+    id: str
+    fixture: str
+    sample: Sample
+}
+
+/// A suite worker receives one case ID and batch size. The suite supplies the
+/// fixture identity independently so stale workers cannot silently match.
+pub fn worker(dispatch: (str, u64) -> (str, Sample)) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let batch = std.num.parse_u64(args[1]) ?? 0
+    if batch == 0 || batch > 1000000 { return 2 }
+    let (fixture, sample) = dispatch(args[0], batch)
+    if std.perf.peak_rss_bytes() is .Some(bytes) { sample.peak_bytes = bytes.to_i64() }
+    let reply = Reply { id: args[0].clone(), fixture, sample }
+    let sent = try std.sys.Stdio.write_out(std.json.encode(reply))
+    if sent.is_ok() { 0 } else { 2 }
+}
+
+priv fn unpack(c: Case, output: str, move process: Sample) -> Sample {
+    if !process.error.is_empty() { return move process }
+    let response = try std.json.decode<Reply>(output)
+    if response is .Ok(r) {
+        if r.id != c.id || r.fixture != c.fixture {
+            process.error = "worker case or fixture mismatch"
+        } else if r.sample.operations != c.batch && r.sample.error.is_empty() {
+            process.error = "worker batch mismatch"
+        } else {
+            let s = r.sample.clone()
+            s.cpu_us = process.cpu_us
+            if process.peak_bytes >= 0 { s.peak_bytes = process.peak_bytes }
+            return move s
+        }
+    } else { process.error = "invalid worker response" }
+    move process
+}

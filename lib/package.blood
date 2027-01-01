@@ -1,0 +1,5 @@
+Package {
+    name: "bench"
+    ffi: Ffi { symbols: ["getrusage"] }
+    src: "src"
+}

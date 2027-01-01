@@ -1,0 +1,5 @@
+Package {
+    name: "web_server"
+    entry: "web_server.main"
+    src: "src"
+}

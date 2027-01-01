@@ -1,0 +1,7 @@
+Package {
+    name: "cli"
+    ffi: Ffi {}
+    entry: "cli.main"
+    src: "cli"
+    deps: [Dep { name: "bench", allow_ffi: true }]
+}

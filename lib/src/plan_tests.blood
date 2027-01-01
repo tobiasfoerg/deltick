@@ -1,0 +1,25 @@
+namespace bench
+
+test "external comparison varies authority and refuses invalid URLs" {
+    let c = Case { id: "route", kind: "http", url: "http://{target}/count", body: .Some("42"), status: 200 }
+    let p = Plan { cases: [c] }
+    let targets = Targets { base: "127.0.0.1:8081", head: .Some("localhost:8082") }
+    assert(validate(p, targets).is_empty())
+    targets.base = "host.invalid"
+    assert(!validate(p, targets).is_empty())
+    targets.base = "localhost:8081/other"
+    assert(!validate(p, targets).is_empty())
+    targets.base = "localhost:8081"
+    p.cases[0].url = "http://{target}/count?input={target}"
+    assert(!validate(p, targets).is_empty())
+}
+
+test "plan defaults and comparison constraints" {
+    let p = std.json.decode<Plan>(r#"{"cases":[{"id":"echo","kind":"command","argv":["{target}/echo"]}]}"#)?
+    assert(p.repeats == 6)
+    assert(validate(p, Targets {}) != "")
+    let t = Targets { base: "a", head: .Some("b") }
+    assert(validate(p, t) == "")
+    p.repeats = 3
+    assert(validate(p, t) != "")
+}

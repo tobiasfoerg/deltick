@@ -1,0 +1,16 @@
+{
+  "conditions": "loopback; new server per sample; connection close",
+  "cases": [
+    {
+      "id": "get/ok",
+      "kind": "http",
+      "argv": ["./out/web_server", "18080"],
+      "url": "http://127.0.0.1:18080/ok",
+      "ready": "/health",
+      "status": 200,
+      "body": "ok",
+      "concurrency": 4,
+      "requests": 100
+    }
+  ]
+}

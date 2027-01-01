@@ -1,0 +1,24 @@
+namespace bench
+
+@derive(std.Json)
+pub struct Sample {
+    pub ns: u64
+    pub error: str
+    pub operations: u64
+    pub errors: u64
+    pub latency_ns: Vec<u64>
+    pub startup_ns: u64
+    pub cpu_us: i64
+    pub peak_bytes: i64
+    pub client_cpu_us: i64
+    pub client_peak_bytes: i64
+    pub heap_allocs: Option<u64> = .None
+    pub heap_bytes: Option<u64> = .None
+}
+
+pub fn empty() -> Sample {
+    Sample {
+        ns: 0, error: "", operations: 0, errors: 0, latency_ns: [], startup_ns: 0,
+        cpu_us: -1, peak_bytes: -1, client_cpu_us: -1, client_peak_bytes: -1
+    }
+}

@@ -1,0 +1,352 @@
+namespace bench
+
+test "invalid response lengths cannot validate as an empty body" {
+    assert(!parse_head("HTTP/1.1 200 OK\r\nContent-Length: bogus\r\n\r\n").valid)
+    assert(!parse_head("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 3\r\n\r\n").valid)
+    assert(!parse_head("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n").valid)
+}
+
+@derive(Copy)
+priv struct FixtureCfg {
+    raw: i32
+    mode: u64
+    barrier: u64
+    idle_ms: u64
+}
+
+priv fn fx_has_head_end(view: [u8]) -> bool {
+    let n: u64 = view.len()
+    if n < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fx_request_path(buf: std.bytes.Bytes) -> str {
+    let view = buf.view_of()
+    let text = try { std.text.from_utf8_slice(view)? } catch { std.Malformed { .. } => return "/" }
+    let lines = text.lines()
+    if lines.len() == 0u64 { return "/" }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return "/" }
+    parts[1].clone()
+}
+
+priv fn fx_respond(conn: std.os.Fd, path: str) -> () needs { std.sys.Net, std.sys.Clock } {
+    if path.starts_with("/hang") {
+        std.sys.Clock.sleep(std.time.millis(120i64))
+    } else if path.starts_with("/slow") {
+        std.sys.Clock.sleep(std.time.millis(40i64))
+    }
+    let resp: str = if path.starts_with("/wrong") {
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+    } else if path.starts_with("/badbody") {
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbad!"
+    } else if path.starts_with("/chunked") {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    } else if path.starts_with("/nolength") {
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclosed"
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(resp)
+    let _ = try std.sys.Net.send(conn, out.view_of())
+}
+
+priv fn fx_read_path(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(conn, false)
+    let buf = std.bytes.Bytes.new()
+    let got = false
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let r = try std.sys.Net.recv_upto(conn, mut buf, 4096u64)
+        let n: u64 = match r {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { break }
+        if fx_has_head_end(buf.view_of()) {
+            got = true
+            break
+        }
+        i += 1u64
+    }
+    if got { fx_request_path(buf) } else { "" }
+}
+
+priv fn fx_serve_conn(conn: std.os.Fd) -> () needs { std.sys.Net, std.sys.Clock } {
+    let path = fx_read_path(conn)
+    if !path.is_empty() { fx_respond(conn, path) }
+}
+
+priv fn fx_thread(move cfg: FixtureCfg) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let lst = std.os.from_raw(cfg.raw)
+    if cfg.mode == 1u64 {
+        // Hold /ok load requests until `barrier` are in flight; other paths
+        // (such as /health readiness probes) answer immediately.
+        let raws: Vec<i32> = Vec.with_capacity(cfg.barrier)
+        let held: u64 = 0u64
+        while held < cfg.barrier {
+            let acc = try std.sys.Net.accept(lst)
+            match acc {
+                .Ok(fd) => {
+                    let path = fx_read_path(fd)
+                    if path.is_empty() {
+                        std.sys.Net.close_quiet(move fd)
+                    } else if path.starts_with("/ok") {
+                        raws.push(std.os.into_raw(move fd))
+                        held += 1u64
+                    } else {
+                        fx_respond(fd, path)
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        for raw in raws {
+            let conn = std.os.from_raw(raw)
+            fx_respond(conn, "/ok")
+            std.sys.Net.close_quiet(move conn)
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(lst, true)
+    let opened = try std.sys.Poll.open()
+    let p: std.sys.Poller = match opened {
+        .Ok(po) => po,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move lst)
+            return 1u64
+        },
+    }
+    let _ = try std.sys.Poll.register(mut p, lst.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let idle_ns: u64 = cfg.idle_ms * 1_000_000u64
+    let last = std.sys.Clock.now()
+    let hard_end: u64 = last + 10_000_000_000u64
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let running = true
+    while running {
+        let now = std.sys.Clock.now()
+        if now >= hard_end || now - last >= idle_ns { break }
+        let wait_ns = idle_ns - (now - last)
+        let w = try std.sys.Poll.wait(mut p, mut events, .Some(wait_ns))
+        let n: u64 = match w {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 { continue }
+        let accepting = true
+        while accepting {
+            let acc = try std.sys.Net.accept(lst)
+            match acc {
+                .Ok(fd) => {
+                    fx_serve_conn(fd)
+                    std.sys.Net.close_quiet(move fd)
+                    last = std.sys.Clock.now()
+                },
+                .Err(_) => accepting = false,
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut p)
+    std.sys.Net.close_quiet(move lst)
+    0u64
+}
+
+priv fn fx_listen() -> Option<(i32, u16)> needs { std.sys.Host, std.os.Libc } {
+    let lst: std.os.Fd = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 128 }) {
+        .Ok(fd) => fd,
+        .Err(_) => return Option.None,
+    }
+    let port: u16 = match try std.sys.Net.local_port(lst) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move lst)
+            return Option.None
+        },
+    }
+    Option.Some((std.os.into_raw(move lst), port))
+}
+
+priv fn web_for(port: u16, path: str, ready: str, body: str, status: u64, concurrency: u64, requests: u64) -> Web {
+    Web {
+        url: "http://127.0.0.1:${port}${path}", ready: ready.clone(), body: body.clone(), status,
+        concurrency, requests, server: []
+    }
+}
+
+priv fn error_sample(message: str) -> Sample {
+    Sample {
+        ns: 0u64, error: message.clone(), operations: 0u64, errors: 0u64, latency_ns: Vec.new<u64>(),
+        startup_ns: 0u64, cpu_us: -1i64, peak_bytes: -1i64, client_cpu_us: -1i64, client_peak_bytes: -1i64
+    }
+}
+
+priv fn fixture_run(mode: u64, barrier: u64, idle_ms: u64, body: (u16) -> Sample) -> Sample needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads } {
+    let .Some((raw, port)) = fx_listen() else { return error_sample("fixture listen failed") }
+    let spawned = std.sys.Thread.spawn(FixtureCfg { raw, mode, barrier, idle_ms }) { move c => fx_thread(c) }
+    match spawned {
+        .Ok(thread) => {
+            let result = body(port)
+            let joined = std.sys.Thread.join(move thread)
+            let _ = joined
+            result
+        },
+        .Err(_) => {
+            let fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            error_sample("fixture thread spawn failed")
+        },
+    }
+}
+
+test "http loads concurrently against a local loopback server" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, UsageSys } {
+        // The fixture accepts 4 connections before answering any: only a real
+        // 4-way concurrent client can complete the first wave.
+        let s = fixture_run(1u64, 4u64, 100u64) { port =>
+            http(web_for(port, "/ok", "/health", "ok", 200u64, 4u64, 8u64), 5000u64)
+        }
+        assert s.error.is_empty()
+        assert s.operations == 8u64
+        assert s.errors == 0u64
+        assert s.latency_ns.len() == 8u64
+        assert s.ns > 0u64
+        assert s.startup_ns == 0u64
+        assert s.cpu_us == -1i64 && s.peak_bytes == -1i64
+        assert s.client_peak_bytes > 0i64
+        assert s.client_cpu_us >= 0i64
+    }
+}
+
+test "http reports status and body mismatches as errors" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, UsageSys } {
+        let s = fixture_run(0u64, 0u64, 100u64) { port =>
+            let wrong_status = http(web_for(port, "/ok", "/ok", "ok", 201u64, 2u64, 4u64), 3000u64)
+            assert !wrong_status.error.is_empty()
+            assert wrong_status.operations == 0u64
+            assert wrong_status.errors == 4u64
+            assert wrong_status.latency_ns.len() == 4u64
+            let wrong_body = http(web_for(port, "/ok", "/ok", "different", 200u64, 2u64, 3u64), 3000u64)
+            assert !wrong_body.error.is_empty()
+            assert wrong_body.operations == 0u64
+            assert wrong_body.errors == 3u64
+            let bad_route = http(web_for(port, "/wrong", "/ok", "ok", 200u64, 1u64, 1u64), 3000u64)
+            assert !bad_route.error.is_empty()
+            assert bad_route.errors == 1u64
+            wrong_body
+        }
+        assert !s.error.is_empty()
+    }
+}
+
+test "http reads chunked and close-delimited response bodies" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, UsageSys } {
+        let s = fixture_run(0u64, 0u64, 100u64) { port =>
+            let chunked = http(web_for(port, "/chunked", "/ok", "hello world", 200u64, 2u64, 3u64), 3000u64)
+            assert chunked.error.is_empty()
+            assert chunked.operations == 3u64 && chunked.errors == 0u64
+            let closed = http(web_for(port, "/nolength", "/ok", "closed", 200u64, 1u64, 1u64), 3000u64)
+            assert closed.error.is_empty()
+            assert closed.operations == 1u64 && closed.errors == 0u64
+            let query = http(web_for(port, "/ok?x=1", "/health", "ok", 200u64, 1u64, 1u64), 3000u64)
+            assert query.error.is_empty() && query.operations == 1u64
+            query
+        }
+        assert s.error.is_empty() && s.operations == 1u64
+    }
+}
+
+test "http bounds a hanging server with the timeout" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, UsageSys } {
+        let started = std.sys.Clock.now()
+        let s = fixture_run(0u64, 0u64, 80u64) { port =>
+            http(web_for(port, "/hang", "/ok", "ok", 200u64, 2u64, 2u64), 40u64)
+        }
+        let elapsed = std.sys.Clock.now() - started
+        assert !s.error.is_empty()
+        assert s.operations == 0u64
+        assert s.errors == 2u64
+        assert elapsed < 1_000_000_000u64
+    }
+}
+
+test "http validates arguments locally without network traffic" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, UsageSys } {
+        let bad_url = Web { url: "ftp://127.0.0.1:1/", ready: "/", body: "ok", status: 200u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s1 = http(bad_url, 50u64)
+        assert !s1.error.is_empty() && s1.operations == 0u64 && s1.errors == 0u64
+        let bad_conc = Web { url: "http://127.0.0.1:1/", ready: "/", body: "ok", status: 200u64, concurrency: 0u64, requests: 1u64, server: [] }
+        let s2 = http(bad_conc, 50u64)
+        assert !s2.error.is_empty()
+        let bad_timeout = Web { url: "http://127.0.0.1:1/", ready: "/", body: "ok", status: 200u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s3 = http(bad_timeout, 0u64)
+        assert !s3.error.is_empty()
+        let bad_status = Web { url: "http://127.0.0.1:1/", ready: "/", body: "ok", status: 99u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s4 = http(bad_status, 50u64)
+        assert !s4.error.is_empty()
+        // Hostnames other than localhost are refused locally without DNS.
+        let bad_host = Web { url: "http://example.com/", ready: "/", body: "ok", status: 200u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s5 = http(bad_host, 50u64)
+        assert !s5.error.is_empty() && s5.operations == 0u64 && s5.errors == 0u64
+        let bad_ready_space = Web { url: "http://127.0.0.1:1/", ready: "/bad path", body: "ok", status: 200u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s6 = http(bad_ready_space, 50u64)
+        assert !s6.error.is_empty() && s6.operations == 0u64
+        let bad_ready_crlf = Web { url: "http://127.0.0.1:1/", ready: "/x\r\nY", body: "ok", status: 200u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s7 = http(bad_ready_crlf, 50u64)
+        assert !s7.error.is_empty() && s7.operations == 0u64
+        let bad_path = Web { url: "http://127.0.0.1:1/ok", ready: "relative", body: "ok", status: 200u64, concurrency: 1u64, requests: 1u64, server: [] }
+        let s8 = http(bad_path, 50u64)
+        assert !s8.error.is_empty() && s8.operations == 0u64
+    }
+}
+
+test "http managed server start and readiness failure are bounded and cleaned up" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, UsageSys } {
+        let bad = Web {
+            url: "http://127.0.0.1:1/", ready: "/", body: "ok", status: 200u64,
+            concurrency: 1u64, requests: 1u64, server: ["/definitely/missing/bench-web-fixture"]
+        }
+        let s0 = http(bad, 100u64)
+        assert !s0.error.is_empty()
+        assert s0.operations == 0u64
+        let started = std.sys.Clock.now()
+        let sleepy = Web {
+            url: "http://127.0.0.1:1/", ready: "/", body: "ok", status: 200u64,
+            concurrency: 1u64, requests: 1u64, server: ["/bin/sleep", "5"]
+        }
+        let s1 = http(sleepy, 80u64)
+        let elapsed = std.sys.Clock.now() - started
+        assert !s1.error.is_empty()
+        assert s1.operations == 0u64
+        assert elapsed < 2_000_000_000u64
+    }
+}
+
+test "http external server that never listens fails with request errors" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, UsageSys } {
+        let w = Web { url: "http://127.0.0.1:1/ok", ready: "/health", body: "ok", status: 200u64, concurrency: 2u64, requests: 2u64, server: [] }
+        let s = http(w, 300u64)
+        assert !s.error.is_empty()
+        assert s.operations == 0u64
+        assert s.errors == 0u64
+        assert s.latency_ns.is_empty()
+    }
+}
+
+test "http sustains 128 simultaneous loopback requests" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, UsageSys } {
+        let s = fixture_run(1u64, 128u64, 100u64) { port =>
+            http(web_for(port, "/ok", "/health", "ok", 200u64, 128u64, 128u64), 5000u64)
+        }
+        assert s.error.is_empty()
+        assert s.operations == 128u64 && s.errors == 0u64
+        assert s.latency_ns.len() == 128u64
+    }
+}

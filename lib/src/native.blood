@@ -1,0 +1,116 @@
+/// Native Blood function benchmarking: one checked, batched wall-clock sample.
+///
+/// `measure` owns the timing boundary. Setup, validation, result consumption and teardown all
+/// happen outside the clock, while every timed operation runs against a fresh, typed fixture and
+/// leaves a result for the harness to consume. Use the returned `Sample.ns` with
+/// `Sample.operations` for a per-operation estimate; run warmup samples and several batch sizes
+/// in the caller.
+namespace bench
+
+/// Measures `batch` operations of `op` and returns one aggregate `Sample`.
+///
+/// Contract, in order:
+/// 1. If `batch == 0`, returns `empty()` with `error = "batch must be at least 1"` and invokes no
+///    callback.
+/// 2. Calls `setup(c)` `batch` times before reading the clock, once per operation, giving each
+///    operation its own fresh fixture `F` at the declared initial state.
+/// 3. Starts the clock and runs `op(mut fixture)` exactly `batch` times, storing every result
+///    `R` in a preallocated `Vec`. Each index passes through `std.u64.black_box` to discourage
+///    constant folding. This cannot prevent simplification of a constant operation. Stops the
+///    clock immediately after the last result is stored.
+/// 4. Outside the timed interval, hashes every stored result with `std.Hash.hash` into an XOR
+///    checksum and passes that checksum through `std.u64.black_box`. This keeps even pure
+///    results alive when a validator ignores them. Then calls
+///    `validate(c, fixture, result)` once per operation, in order. Returning `""` means valid; a
+///    non-empty string marks that operation failed. All results are checked; `Sample.error`
+///    keeps the first failure message and `Sample.errors` counts all failures.
+/// 5. Outside the timed interval, calls `teardown(c, fixture)` once per fixture after validation,
+///    then drops the fixtures and results.
+///
+/// Returned `Sample` fields:
+/// - `ns`: wall-clock nanoseconds for the timed `op` loop (setup, hashing, validation and
+///   teardown excluded).
+/// - `operations`: `batch` (for `batch > 0`), even when validation reports errors.
+/// - `errors`: number of operations whose validator returned a non-empty string.
+/// - `error`: first validator message, or `""` when every operation validated.
+/// - `latency_ns`: empty; a batched sample records one aggregate interval, not per-operation
+///   latencies. Heap counters cover this thread's timed loop.
+///   `startup_ns` is `0`; `cpu_us`, `peak_bytes`, `client_cpu_us` and
+///   `client_peak_bytes` stay `-1` (not measured by this function).
+///
+/// Bounds:
+/// - `C` is borrowed for the call and is never consumed.
+/// - `F: std.Storable`: fixtures live in a `Vec`, are mutably borrowed by `op`, and must own
+///   their data (no views, slices or closures).
+/// - `R: std.Hash`: results are consumed by a scalar checksum. Primitive results, `str`, `()` and
+///   `@derive(Hash)` structs satisfy this.
+///
+/// Closure binder notes: an unannotated `op` binder inherits `mut`, while an explicit annotation
+/// must say `{ mut f: Fixture => ... }`. Validate and teardown binders are read borrows. Named
+/// functions with matching signatures (`mut` on the fixture for `op`, `view` on read-only
+/// parameters for `validate`/`teardown`) work as callbacks too.
+///
+/// The per-operation estimate `ns / operations` includes loop, opaque-index and result-append
+/// overhead; use batches large enough to amortize it and compare several batch sizes. This
+/// function performs no warmup and does not retry or bound setup/op/teardown time itself.
+///
+/// ```blood
+/// let s = bench.measure(
+///     3u64, 64u64,
+///     { c => c },                              // setup: case -> fresh fixture
+///     { f => f * 2u64 + 1u64 },                // op: mut fixture -> result
+///     { _c, f, r => if r == f * 2u64 + 1u64 { "" } else { "wrong value" } },
+///     { _c, _f => () },
+/// )
+/// assert s.error == "" && s.operations == 64u64 && s.errors == 0u64
+/// ```
+pub fn measure<C, F: std.Storable, R: std.Hash>(
+    c: C,
+    batch: u64,
+    setup: C -> F,
+    op: (mut F) -> R,
+    validate: (C, view F, view R) -> str,
+    teardown: (C, view F) -> (),
+) -> Sample {
+    if batch == 0u64 {
+        let s: Sample = empty()
+        s.error = "batch must be at least 1"
+        return s
+    }
+    let fixtures: Vec<F> = Vec.with_capacity<F>(batch)
+    for _ in 0..batch {
+        fixtures.push(setup(c))
+    }
+    let results: Vec<R> = Vec.with_capacity<R>(batch)
+    let span = std.perf.Span.begin()
+    for i in 0..batch {
+        let idx: u64 = std.u64.black_box(i)
+        results.push(op(mut fixtures[idx]))
+    }
+    let delta = span.end()
+    let errors: u64 = 0u64
+    let error: str = ""
+    let checksum: u64 = 0u64
+    for i in 0..batch {
+        checksum = checksum ^ std.Hash.hash(results[i])
+        let msg: str = validate(c, fixtures[i], results[i])
+        if !msg.is_empty() {
+            if errors == 0u64 {
+                error = msg
+            }
+            errors += 1u64
+        }
+    }
+    checksum = std.u64.black_box(checksum)
+    for f in fixtures {
+        teardown(c, f)
+    }
+    let s: Sample = empty()
+    s.ns = delta.elapsed_ns
+    s.heap_allocs = .Some(delta.allocs)
+    s.heap_bytes = .Some(delta.heap_bytes)
+    s.error = error
+    s.operations = batch
+    s.errors = errors
+    s
+}
